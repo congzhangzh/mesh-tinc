@@ -20,6 +20,10 @@
 
 #include "system.h"
 
+#ifdef HAVE_POSIX_SPAWN
+#include <spawn.h>
+#endif
+
 #include "conf.h"
 #include "device.h"
 #include "logger.h"
@@ -27,6 +31,120 @@
 #include "script.h"
 #include "xalloc.h"
 #include "sandbox.h"
+
+#ifdef HAVE_POSIX_SPAWN
+
+extern char **environ;
+
+/* Do these two start with the same "NAME="? */
+static bool same_variable(const char *a, const char *b) {
+	size_t len = strcspn(a, "=");
+	return !strncmp(a, b, len) && (b[len] == '=' || !b[len]);
+}
+
+/* What tincd has in its own environment, but with the variables in env instead of those with the same name */
+static char **script_environment(const environment_t *env) {
+	size_t count = 0;
+
+	while(environ && environ[count]) {
+		count++;
+	}
+
+	char **result = xzalloc((count + env->n + 1) * sizeof(*result));
+	size_t n = 0;
+
+	for(size_t i = 0; i < count; i++) {
+		bool replaced = false;
+
+		for(int j = 0; j < env->n && !replaced; j++) {
+			replaced = same_variable(env->entries[j], environ[i]);
+		}
+
+		if(!replaced) {
+			result[n++] = environ[i];
+		}
+	}
+
+	for(int i = 0; i < env->n; i++) {
+		bool replaced = false;
+
+		for(int j = i + 1; j < env->n && !replaced; j++) {
+			replaced = same_variable(env->entries[j], env->entries[i]);
+		}
+
+		if(!replaced) {
+			result[n++] = env->entries[i];
+		}
+	}
+
+	return result;
+}
+
+/* As system(), but the environment is for the script only. tincd's own must not change while it
+   runs: the thread that looks up names (lookup.c) may be reading it in the C library. */
+static int run_command(const char *command, const environment_t *env) {
+#ifdef __ANDROID__
+	static const char shell[] = "/system/bin/sh";
+#else
+	static const char shell[] = "/bin/sh";
+#endif
+	char *argv[] = {"sh", "-c", (char *)command, NULL};
+	struct sigaction ignore = {0}, old_int, old_quit;
+	sigset_t block, old_mask, defaults;
+	posix_spawnattr_t attr;
+	pid_t pid;
+	int status = -1;
+
+	ignore.sa_handler = SIG_IGN;
+	sigemptyset(&ignore.sa_mask);
+	sigaction(SIGINT, &ignore, &old_int);
+	sigaction(SIGQUIT, &ignore, &old_quit);
+	sigemptyset(&block);
+	sigaddset(&block, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &block, &old_mask);
+
+	sigemptyset(&defaults);
+
+	if(old_int.sa_handler != SIG_IGN) {
+		sigaddset(&defaults, SIGINT);
+	}
+
+	if(old_quit.sa_handler != SIG_IGN) {
+		sigaddset(&defaults, SIGQUIT);
+	}
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setsigmask(&attr, &old_mask);
+	posix_spawnattr_setsigdefault(&attr, &defaults);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+	char **environment = script_environment(env);
+	int err = posix_spawn(&pid, shell, NULL, &attr, argv, environment);
+	free(environment);
+	posix_spawnattr_destroy(&attr);
+
+	if(!err) {
+		while(waitpid(pid, &status, 0) < 0) {
+			if(errno != EINTR) {
+				err = errno;
+				status = -1;
+				break;
+			}
+		}
+	}
+
+	sigaction(SIGINT, &old_int, NULL);
+	sigaction(SIGQUIT, &old_quit, NULL);
+	sigprocmask(SIG_SETMASK, &old_mask, NULL);
+
+	if(err) {
+		errno = err;
+	}
+
+	return status;
+}
+
+#else
 
 #ifdef HAVE_PUTENV
 static void unputenv(const char *p) {
@@ -68,6 +186,24 @@ static void unputenv(const char *p) {
 #else
 static void putenv(const char *p) {}
 static void unputenv(const char *p) {}
+#endif
+
+/* Here tincd's own environment changes while the script runs. On Windows that does not disturb
+   the thread that looks up names (lookup.c): the system guards its environment with a lock. */
+static int run_command(const char *command, const environment_t *env) {
+	for(int i = 0; i < env->n; i++) {
+		putenv(env->entries[i]);
+	}
+
+	int status = system(command);
+
+	for(int i = 0; i < env->n; i++) {
+		unputenv(env->entries[i]);
+	}
+
+	return status;
+}
+
 #endif
 
 static const int min_env_size = 10;
@@ -149,13 +285,16 @@ bool execute_script(const char *name, environment_t *env) {
 	char scriptname[PATH_MAX];
 	char *command;
 
-	snprintf(scriptname, sizeof(scriptname), "%s" SLASH "%s%s", confbase, name, scriptextension);
+	/* Not set yet while tincd has not read ScriptsExtension */
+	const char *extension = scriptextension ? scriptextension : "";
+
+	snprintf(scriptname, sizeof(scriptname), "%s" SLASH "%s%s", confbase, name, extension);
 
 	/* First check if there is a script */
 
 #ifdef HAVE_WINDOWS
 
-	if(!*scriptextension) {
+	if(!*extension) {
 		const char *pathext = getenv("PATHEXT");
 
 		if(!pathext) {
@@ -205,27 +344,15 @@ bool execute_script(const char *name, environment_t *env) {
 
 	logger(DEBUG_STATUS, LOG_INFO, "Executing script %s", name);
 
-	/* Set environment */
-
-	for(int i = 0; i < env->n; i++) {
-		putenv(env->entries[i]);
-	}
-
 	if(scriptinterpreter) {
 		xasprintf(&command, "%s \"%s\"", scriptinterpreter, scriptname);
 	} else {
 		xasprintf(&command, "\"%s\"", scriptname);
 	}
 
-	int status = system(command);
+	int status = run_command(command, env);
 
 	free(command);
-
-	/* Unset environment */
-
-	for(int i = 0; i < env->n; i++) {
-		unputenv(env->entries[i]);
-	}
 
 	if(status != -1) {
 #ifdef WEXITSTATUS

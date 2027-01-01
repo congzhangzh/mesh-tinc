@@ -34,6 +34,7 @@
 #include "ecdsa.h"
 #include "graph.h"
 #include "logger.h"
+#include "lookup.h"
 #include "names.h"
 #include "net.h"
 #include "netutl.h"
@@ -46,6 +47,9 @@
 #include "xalloc.h"
 #include "keys.h"
 #include "sandbox.h"
+#include "sptps.h"
+#include "tcp_holepunch.h"
+#include "path_order.h"
 
 #ifdef HAVE_MINIUPNPC
 #include "upnp.h"
@@ -56,6 +60,8 @@ static io_t device_io;
 devops_t devops;
 bool device_standby = false;
 
+uint8_t sptps_preferred_suite = SPTPS_CHACHA_POLY1305;
+uint16_t sptps_cipher_suites = SPTPS_ALL_CIPHER_SUITES;
 char *proxyhost = NULL;
 char *proxyport = NULL;
 char *proxyuser = NULL;
@@ -158,7 +164,148 @@ void regenerate_key(void) {
 	}
 }
 
-void load_all_nodes(void) {
+/* When a name in UDPAddress is looked up */
+typedef enum pin_lookup_t {
+	PIN_START,              /* tincd starts: wait for the answer, nothing runs yet that could suffer */
+	PIN_RELOAD,             /* ask, and keep the pin as it is until the answer comes */
+	PIN_ANSWERED,           /* it came */
+} pin_lookup_t;
+
+static void load_udp_pin(node_t *n, splay_tree_t *config, pin_lookup_t when) {
+	char *value = NULL;
+	n->udp_pin_open = false;
+
+	if(!get_config_string(lookup_config(config, "UDPAddress"), &value)) {
+		set_node_udp_pin(n, NULL, false);
+		return;
+	}
+
+	char *port = strpbrk(value, " \t");
+
+	if(port) {
+		*port++ = 0;
+		port += strspn(port, " \t");
+
+		if(!*port) {
+			port = NULL;
+		}
+	}
+
+	const char *service = port ? port : "0";
+	struct addrinfo *ai = when == PIN_START ? lookup_name_wait(value, service, SOCK_DGRAM) : lookup_name(value, service, SOCK_DGRAM, when == PIN_RELOAD);
+	n->udp_pin_open = lookup_is_open(value, service, SOCK_DGRAM, NULL);
+
+	if(!ai && n->udp_pin_open) {
+		free(value);
+		return;
+	}
+
+	if(!ai) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Could not resolve UDPAddress %s of %s, its UDP address is not pinned", value, n->name);
+		set_node_udp_pin(n, NULL, false);
+		free(value);
+		return;
+	}
+
+	sockaddr_t sa = {0};
+	memcpy(&sa, ai->ai_addr, MIN(ai->ai_addrlen, sizeof(sa)));
+	sockaddrunmap(&sa);
+	lookup_free(ai);
+
+	/* A pin without a port needs a source for the port */
+	if(!port && n != myself && !node_knob(n, KNOB_UDP_PULL) && !node_knob(n, KNOB_UDP_PASSIVE)) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "UDPAddress %s of %s has no port and UDPPull and UDPPassive are both off, so nothing can set the port: not pinning it", value, n->name);
+		set_node_udp_pin(n, NULL, false);
+		free(value);
+		return;
+	}
+
+	set_node_udp_pin(n, &sa, port != NULL);
+	free(value);
+}
+
+/* There is an answer for a name in a UDPAddress. It counts only where the line still says so. */
+void udp_pin_answered(void) {
+	for splay_each(node_t, n, &node_tree) {
+		if(n->udp_pin_open) {
+			splay_tree_t config;
+			init_configuration(&config);
+			read_host_config(&config, n->name, false);
+			load_udp_pin(n, &config, PIN_ANSWERED);
+			splay_empty_tree(&config);
+		}
+	}
+}
+
+/* The receiving knobs in a node's host configuration; unset ones follow tinc.conf */
+static void load_addr_knobs(node_t *n, splay_tree_t *config) {
+	for(int k = 0; k < 4; k++) {
+		bool value;
+
+		if(n != myself && get_config_bool(lookup_config(config, addr_knob_name[k]), &value)) {
+			n->addr_knob[k] = value ? KNOB_YES : KNOB_NO;
+		} else {
+			n->addr_knob[k] = KNOB_UNSET;
+		}
+	}
+
+	/* DirectPath: the order of the direct paths to this node (see tcp_holepunch.h) */
+	n->direct_path = DIRECT_PATH_UDP;
+	char *direct_path = NULL;
+
+	if(n != myself && get_config_string(lookup_config(config, "DirectPath"), &direct_path)) {
+		if(!parse_direct_path(direct_path, &n->direct_path)) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "DirectPath of %s must be udp, udp,tcp, tcp,udp or tcp, got \"%s\": udp", n->name, direct_path);
+			n->direct_path = DIRECT_PATH_UDP;
+		} else if(n->direct_path != DIRECT_PATH_UDP && n->direct_path != DIRECT_PATH_TCP && !tcp_holepunch) {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "DirectPath = %s for %s needs TCPHolePunch = yes to punch; without it only the data rules apply", direct_path, n->name);
+		}
+
+		free(direct_path);
+	}
+
+	/* PathOrder from hosts/<name>; with a list in effect, DirectPath is not read */
+	path_order_load_node(n, config);
+
+	/* UDPKeepalive: probe this node's UDP path while idle, so a NAT on the way keeps its mapping */
+	n->udp_keepalive = 0;
+
+	if(n != myself && get_config_int(lookup_config(config, "UDPKeepalive"), &n->udp_keepalive) && n->udp_keepalive < 0) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "UDPKeepalive of %s must be 0 (off) or a number of seconds, got %d: off", n->name, n->udp_keepalive);
+		n->udp_keepalive = 0;
+	}
+
+	/* UDPRelay: our own data for other nodes may go over n if the way without it is bad. Ours to decide, so it is not in
+	   any edge; the map may lead over n without it. */
+	n->udp_relay = false;
+
+	if(n != myself) {
+		get_config_bool(lookup_config(config, "UDPRelay"), &n->udp_relay);
+	}
+
+	/* NeighbourLink = no for n: it is never dialled as a neighbour when the center is gone (a phone, say) */
+	n->neighbour.never = false;
+	bool may_link;
+
+	if(n != myself && get_config_bool(lookup_config(config, "NeighbourLink"), &may_link)) {
+		n->neighbour.never = !may_link;
+	}
+
+	/* DataOverTCP: send our own data to n over our direct meta connection with it, not UDP. Unlike TCPOnly it stays
+	   here: it is not a connection option, so no edge carries it and no other node changes how it reaches n; packets
+	   we relay for others and the UDP probes are left alone. For a pair whose UDP the network on the way hurts. */
+	n->data_over_tcp = false;
+
+	if(n != myself) {
+		get_config_bool(lookup_config(config, "DataOverTCP"), &n->data_over_tcp);
+	}
+
+	if(n != myself && !lookup_config(config, "UDPAddress") && !node_knob(n, KNOB_UDP_PULL) && !node_knob(n, KNOB_UDP_PASSIVE)) {
+		logger(DEBUG_ALWAYS, LOG_WARNING, "UDPPull and UDPPassive are both off for %s and it has no UDPAddress, so it never gets a UDP address", n->name);
+	}
+}
+
+void load_all_nodes(bool starting) {
 	DIR *dir;
 	struct dirent *ent;
 	char dname[PATH_MAX];
@@ -211,6 +358,9 @@ void load_all_nodes(void) {
 			n->status.has_address = true;
 		}
 
+		load_addr_knobs(n, &config);
+		load_udp_pin(n, &config, starting ? PIN_START : PIN_RELOAD);
+
 		splay_empty_tree(&config);
 	}
 
@@ -249,6 +399,76 @@ static void read_interpreter(void) {
 	free(interpreter);
 }
 
+// Read CipherSuites and PreferredCipherSuite, used for all SPTPS sessions.
+static bool setup_cipher_suites(void) {
+	uint16_t suites = 0;
+	char *value = NULL;
+
+	if(get_config_string(lookup_config(&config_tree, "CipherSuites"), &value)) {
+		char *saveptr = NULL;
+
+		for(char *tok = strtok_r(value, " \t,", &saveptr); tok; tok = strtok_r(NULL, " \t,", &saveptr)) {
+			uint8_t suite;
+
+			if(!strcasecmp(tok, "all")) {
+				suites |= SPTPS_ALL_CIPHER_SUITES;
+			} else if(sptps_cipher_suite_parse(tok, &suite)) {
+				suites |= 1U << suite;
+			} else {
+				logger(DEBUG_ALWAYS, LOG_ERR, "Unknown cipher suite %s in CipherSuites", tok);
+				free(value);
+				return false;
+			}
+		}
+
+		free(value);
+		value = NULL;
+
+		// Drop the suites this build cannot run (AES-256-GCM needs OpenSSL).
+		suites &= SPTPS_ALL_CIPHER_SUITES;
+
+		if(!suites) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "CipherSuites does not name any cipher suite supported by this build");
+			return false;
+		}
+	} else {
+		suites = SPTPS_ALL_CIPHER_SUITES;
+	}
+
+	uint8_t preferred = SPTPS_CHACHA_POLY1305;
+
+	if(get_config_string(lookup_config(&config_tree, "PreferredCipherSuite"), &value)) {
+		bool ok = sptps_cipher_suite_parse(value, &preferred);
+
+		if(!ok) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "Unknown cipher suite %s in PreferredCipherSuite", value);
+		}
+
+		free(value);
+
+		if(!ok) {
+			return false;
+		}
+
+		if(!(SPTPS_ALL_CIPHER_SUITES & (1U << preferred))) {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "PreferredCipherSuite %s is not supported by this build, ignored", sptps_cipher_suite_name(preferred));
+			preferred = SPTPS_CHACHA_POLY1305;
+		}
+	} else if(!(suites & (1U << preferred))) {
+		// Default to the lowest allowed suite.
+		for(preferred = 0; !(suites & (1U << preferred)); preferred++);
+	}
+
+	if(!(suites & (1U << preferred))) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "PreferredCipherSuite %s is not allowed by CipherSuites", sptps_cipher_suite_name(preferred));
+		return false;
+	}
+
+	sptps_cipher_suites = suites;
+	sptps_preferred_suite = preferred;
+	return true;
+}
+
 bool setup_myself_reloadable(void) {
 	read_interpreter();
 
@@ -256,6 +476,10 @@ bool setup_myself_reloadable(void) {
 
 	if(!get_config_string(lookup_config(&config_tree, "ScriptsExtension"), &scriptextension)) {
 		scriptextension = xstrdup("");
+	}
+
+	if(!setup_cipher_suites()) {
+		return false;
 	}
 
 	char *proxy = NULL;
@@ -393,7 +617,17 @@ bool setup_myself_reloadable(void) {
 	}
 
 	get_config_bool(lookup_config(&config_tree, "UDPDiscovery"), &udp_discovery);
+	neighbour_link = true;
+	get_config_bool(lookup_config(&config_tree, "NeighbourLink"), &neighbour_link);
+
+	for(int k = 0; k < 4; k++) {
+		addr_knob_default[k] = true;
+		get_config_bool(lookup_config(&config_tree, addr_knob_name[k]), &addr_knob_default[k]);
+	}
+
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryKeepaliveInterval"), &udp_discovery_keepalive_interval);
+	loss_limit = LOSS_LIMIT;
+	get_config_int(lookup_config(&config_tree, "UDPLossLimit"), &loss_limit);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryInterval"), &udp_discovery_interval);
 	get_config_int(lookup_config(&config_tree, "UDPDiscoveryTimeout"), &udp_discovery_timeout);
 
@@ -551,6 +785,9 @@ bool setup_myself_reloadable(void) {
 		free(afname);
 	}
 
+	/* PathOrder: with a node-wide list, the families are the ones it names */
+	path_order_read_node_wide();
+
 	get_config_bool(lookup_config(&config_tree, "Hostnames"), &hostnames);
 
 	if(!get_config_int(lookup_config(&config_tree, "KeyExpire"), &keylifetime)) {
@@ -560,6 +797,21 @@ bool setup_myself_reloadable(void) {
 	if(!get_config_bool(lookup_config(&config_tree, "AutoConnect"), &autoconnect)) {
 		autoconnect = true;
 	}
+
+	/* The listening sockets only get SO_REUSEPORT at start, so turning this on
+	   by a reload takes effect at the next restart (dials fall back to any port) */
+	tcp_holepunch = false;
+	get_config_bool(lookup_config(&config_tree, "TCPHolePunch"), &tcp_holepunch);
+	punch_read_config();
+
+#ifndef HAVE_TCP_HOLEPUNCH
+
+	if(tcp_holepunch) {
+		logger(DEBUG_ALWAYS, LOG_WARNING, "%s not supported on this platform", "TCPHolePunch");
+		tcp_holepunch = false;
+	}
+
+#endif
 
 	get_config_bool(lookup_config(&config_tree, "DisableBuggyPeers"), &disablebuggypeers);
 
@@ -632,48 +884,21 @@ static int bind_reusing_port(const sockaddr_t *sa, int from_fd, bind_fn_t setup)
 }
 
 /*
-  Add listening sockets.
+  Bind a listening TCP and UDP socket for each address in ai.
 */
-static bool add_listen_address(char *address, bool bindto) {
-	char *port = myport.tcp;
+static bool path_listen_skipped;        /* PathOrder left out a listen address of an unlisted family */
 
-	if(address) {
-		char *space = strchr(address, ' ');
-
-		if(space) {
-			*space++ = 0;
-			port = space;
-		}
-
-		if(!strcmp(address, "*")) {
-			*address = 0;
-		}
-	}
-
-	struct addrinfo *ai, hint = {0};
-
-	hint.ai_family = addressfamily;
-
-	hint.ai_socktype = SOCK_STREAM;
-
-	hint.ai_protocol = IPPROTO_TCP;
-
-	hint.ai_flags = AI_PASSIVE;
-
-#if HAVE_DECL_RES_INIT
-	res_init();
-
-#endif
-	int err = getaddrinfo(address && *address ? address : NULL, port, &hint, &ai);
-
-	free(address);
-
-	if(err || !ai) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "System call `%s' failed: %s", "getaddrinfo", err == EAI_SYSTEM ? strerror(err) : gai_strerror(err));
-		return false;
-	}
-
+static bool bind_listen_addresses(struct addrinfo *ai, bool bindto) {
 	for(struct addrinfo *aip = ai; aip; aip = aip->ai_next) {
+		// PathOrder: no socket in a family the node-wide list does not name
+		if(!path_family_listed(aip->ai_family)) {
+			char *hostname = sockaddr2hostname((sockaddr_t *)aip->ai_addr);
+			logger(DEBUG_CONNECTIONS, LOG_INFO, "Not listening on %s: PathOrder names no entry of its address family", hostname);
+			free(hostname);
+			path_listen_skipped = true;
+			continue;
+		}
+
 		// Ignore duplicate addresses
 		bool found = false;
 
@@ -690,7 +915,6 @@ static bool add_listen_address(char *address, bool bindto) {
 		if(listen_sockets >= MAXSOCKETS) {
 			listen_sockets = MAXSOCKETS;
 			logger(DEBUG_ALWAYS, LOG_ERR, "Too many listening sockets");
-			freeaddrinfo(ai);
 			return false;
 		}
 
@@ -736,11 +960,121 @@ static bool add_listen_address(char *address, bool bindto) {
 		listen_sockets++;
 	}
 
-	freeaddrinfo(ai);
 	return true;
 }
 
+/* True if the listening sockets from index first on all use the port of the first one */
+static bool listen_ports_match(int first) {
+	if(first >= listen_sockets) {
+		return true;
+	}
+
+	int port = get_bound_port(listen_socket[first].tcp.fd);
+
+	for(int i = first; i < listen_sockets; i++) {
+		if(get_bound_port(listen_socket[i].tcp.fd) != port || get_bound_port(listen_socket[i].udp.fd) != port) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static void close_listen_sockets_from(int first) {
+	for(int i = first; i < listen_sockets; i++) {
+		io_del(&listen_socket[i].tcp);
+		io_del(&listen_socket[i].udp);
+		closesocket(listen_socket[i].tcp.fd);
+		closesocket(listen_socket[i].udp.fd);
+		memset(&listen_socket[i], 0, sizeof(listen_socket[i]));
+	}
+
+	listen_sockets = first;
+}
+
+/*
+  Add listening sockets.
+*/
+static bool add_listen_address(char *address, bool bindto) {
+	char *port = myport.tcp;
+
+	if(address) {
+		char *space = strchr(address, ' ');
+
+		if(space) {
+			*space++ = 0;
+			port = space;
+		}
+
+		if(!strcmp(address, "*")) {
+			*address = 0;
+		}
+	}
+
+	struct addrinfo *ai, hint = {0};
+
+	/* PathOrder: resolve every family, bind_listen_addresses() skips the unlisted ones,
+	   so a ListenAddress of another family is left out instead of failing */
+	hint.ai_family = path_order_node_wide() ? AF_UNSPEC : addressfamily;
+
+	hint.ai_socktype = SOCK_STREAM;
+
+	hint.ai_protocol = IPPROTO_TCP;
+
+	hint.ai_flags = AI_PASSIVE;
+
+#if HAVE_DECL_RES_INIT
+	res_init();
+
+#endif
+	int err = getaddrinfo(address && *address ? address : NULL, port, &hint, &ai);
+
+	bool any_port = port && !strcmp(port, "0");
+
+	free(address);
+
+	if(err || !ai) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "System call `%s' failed: %s", "getaddrinfo", err == EAI_SYSTEM ? strerror(err) : gai_strerror(err));
+		return false;
+	}
+
+	/* With port 0 the first socket takes a port from the kernel and the others reuse it. When
+	   that port is already taken in another address family (IPv4 and IPv6 ports are separate),
+	   bind_reusing_port() falls back to another port: the node would then listen on two ports
+	   but tell peers only one. Start over with a new port until all of them match. */
+	int first = listen_sockets;
+	bool ok = true;
+
+	for(int attempt = 1; ; attempt++) {
+		ok = bind_listen_addresses(ai, bindto);
+
+		// After the last try keep what we have, as tincd did before
+		if(!any_port || listen_ports_match(first) || attempt == 10) {
+			break;
+		}
+
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "Port 0: the address families got different ports, trying another port");
+		close_listen_sockets_from(first);
+	}
+
+	freeaddrinfo(ai);
+	return ok;
+}
+
+/* One tinc-down for each tinc-up. A tincd that refuses to start before it enabled the device has nothing to undo,
+   and the device may be in use by another tincd. */
+static bool device_enabled = false;
+
+/* The same for subnet-up and subnet-down of our own subnets */
+static bool own_subnets_up = false;
+
 void device_enable(void) {
+	if(device_enabled) {
+		return;
+	}
+
+	device_enabled = true;
+
 	if(devops.enable) {
 		devops.enable();
 	}
@@ -754,6 +1088,12 @@ void device_enable(void) {
 }
 
 void device_disable(void) {
+	if(!device_enabled) {
+		return;
+	}
+
+	device_enabled = false;
+
 	environment_t env;
 	environment_init(&env);
 	execute_script("tinc-down", &env);
@@ -804,7 +1144,10 @@ static bool setup_myself(void) {
 	experimental = myself->connection->ecdsa != NULL;
 
 	if(!experimental) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "No private key available, cannot start tinc!");
+		if(ecdsa_private_key_missing(&config_tree)) {
+			logger(DEBUG_ALWAYS, LOG_ERR, "No private key available, cannot start tinc!");
+		}
+
 		return false;
 	}
 
@@ -815,6 +1158,10 @@ static bool setup_myself(void) {
 		experimental = myself->connection->ecdsa != NULL;
 
 		if(!experimental) {
+			if(ecdsa_private_key_required(&config_tree)) {
+				return false;
+			}
+
 			logger(DEBUG_ALWAYS, LOG_WARNING, "Support for SPTPS disabled.");
 		}
 	} else {
@@ -1054,7 +1401,7 @@ static bool setup_myself(void) {
 
 	graph();
 
-	load_all_nodes();
+	load_all_nodes(true);
 
 	/* Open device */
 
@@ -1150,7 +1497,9 @@ static bool setup_myself(void) {
 			memcpy(&listen_socket[i].sa, &sa, salen);
 		}
 	} else {
+relisten:
 		listen_sockets = 0;
+		path_listen_skipped = false;
 		int cfgs = 0;
 
 		for(config_t *cfg = lookup_config(&config_tree, "BindToAddress"); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
@@ -1175,6 +1524,13 @@ static bool setup_myself(void) {
 			if(!add_listen_address(address, NULL)) {
 				return false;
 			}
+	}
+
+	/* PathOrder never stops tincd: if its families left no listen address, run without it */
+	if(!listen_sockets && path_listen_skipped) {
+		path_order_ignore_node_wide(PATH_IGNORED_NO_LISTEN);
+		load_all_nodes(true);
+		goto relisten;
 	}
 
 	if(!listen_sockets) {
@@ -1270,6 +1626,7 @@ bool setup_network(void) {
 
 	/* Run subnet-up scripts for our own subnets */
 
+	own_subnets_up = true;
 	subnet_update(myself, NULL, true);
 
 	return true;
@@ -1293,9 +1650,14 @@ void close_network_connections(void) {
 	}
 
 	list_empty_list(&outgoing_list);
+	lookup_exit();
 
 	if(myself && myself->connection) {
-		subnet_update(myself, NULL, false);
+		if(own_subnets_up) {
+			own_subnets_up = false;
+			subnet_update(myself, NULL, false);
+		}
+
 		free_connection(myself->connection);
 	}
 
@@ -1312,9 +1674,7 @@ void close_network_connections(void) {
 	exit_nodes();
 	exit_connections();
 
-	if(!device_standby) {
-		device_disable();
-	}
+	device_disable();
 
 	free(myport.tcp);
 	free(myport.udp);

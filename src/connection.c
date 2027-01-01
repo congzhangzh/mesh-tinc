@@ -163,12 +163,37 @@ void connection_del(connection_t *c) {
 	list_delete(&connection_list, c);
 }
 
+static const char *proxytype_name(int type) {
+	switch(type) {
+	case PROXY_NONE:
+		return "-";
+
+	case PROXY_SOCKS4:
+		return "socks4";
+
+	case PROXY_SOCKS4A:
+		return "socks4a";
+
+	case PROXY_SOCKS5:
+		return "socks5";
+
+	case PROXY_HTTP:
+		return "http";
+
+	case PROXY_EXEC:
+		return "exec";
+
+	default:
+		return "unknown";
+	}
+}
+
 bool dump_connections(connection_t *cdump) {
 	for list_each(connection_t, c, &connection_list) {
-		send_request(cdump, "%d %d %s %s %x %d %x",
+		send_request(cdump, "%d %d %s %s %x %d %x %s",
 		             CONTROL, REQ_DUMP_CONNECTIONS,
 		             c->name, c->hostname, c->options, c->socket,
-		             c->status.value);
+		             c->status.value, proxytype_name(c->proxytype));
 	}
 
 	return send_request(cdump, "%d %d", CONTROL, REQ_DUMP_CONNECTIONS);

@@ -32,7 +32,8 @@ deps_linux_debian_linux() {
   fi
 
   apt install --no-install-recommends -y \
-    iproute2 iputils-ping iputils-arping \
+    iproute2 iputils-ping iputils-arping netbase \
+    iptables nftables tcpdump \
     python3-cryptography \
     build-essential \
     binfmt-support binutils \

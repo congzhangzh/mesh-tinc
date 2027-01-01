@@ -46,6 +46,10 @@ extern const char *winerror(int);
 #define strerror(x) ((x)>0?strerror(x):winerror(GetLastError()))
 #define sockerrno WSAGetLastError()
 #define sockstrerror(x) winerror(x)
+/* gai_strerror() is gai_strerrorA() on Windows, in the ANSI code page; getaddrinfo() errors are
+   Winsock error codes there, so winerror() can give the message in UTF-8 */
+#undef gai_strerror
+#define gai_strerror(x) winerror(x)
 #define sockwouldblock(x) ((x) == WSAEWOULDBLOCK || (x) == WSAEINTR)
 #define sockmsgsize(x) ((x) == WSAEMSGSIZE)
 #define sockinprogress(x) ((x) == WSAEINPROGRESS || (x) == WSAEWOULDBLOCK)

@@ -92,6 +92,14 @@ void edge_add(edge_t *e) {
 
 	if(e->reverse) {
 		e->reverse->reverse = e;
+
+		if(e->connection) {
+			e->connection->status.edge_met = true;
+		}
+
+		if(e->reverse->connection) {
+			e->reverse->connection->status.edge_met = true;
+		}
 	}
 
 	node = splay_insert(&edge_weight_tree, e);

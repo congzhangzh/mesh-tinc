@@ -34,6 +34,12 @@ tests = {
   'graph': {
     'code': 'test_graph.c',
   },
+  'loss': {
+    'code': 'test_loss.c',
+  },
+  'relay_choice': {
+    'code': 'test_relay_choice.c',
+  },
   'netutl': {
     'code': 'test_netutl.c',
   },
@@ -41,14 +47,35 @@ tests = {
     'code': 'test_net.c',
     'mock': ['execute_script', 'environment_init', 'environment_exit'],
   },
+  'net_change': {
+    'code': 'test_net_change.c',
+  },
+  'moved_peer': {
+    'code': 'test_moved_peer.c',
+    'mock': ['ask_moved_peer'],
+  },
+  'node': {
+    'code': 'test_node.c',
+  },
   'subnet': {
     'code': 'test_subnet.c',
   },
   'protocol': {
     'code': 'test_protocol.c',
   },
+  'protocol_key': {
+    'code': 'test_protocol_key.c',
+    'mock': ['send_request'],
+  },
+  'protocol_misc': {
+    'code': 'test_protocol_misc.c',
+    'mock': ['send_request'],
+  },
   'proxy': {
     'code': 'test_proxy.c',
+  },
+  'sptps': {
+    'code': 'test_sptps.c',
   },
   'utils': {
     'code': 'test_utils.c',

@@ -32,6 +32,11 @@ typedef struct address_cache_t {
 	struct addrinfo *ai;
 	struct addrinfo *aip;
 	unsigned int tried;
+	bool done;                      /* every address was returned; reset_address_cache() starts again */
+	bool dont_ask;                  /* use what is known of the names, do not ask them again */
+	bool name_open;                 /* a name we came across is asked and not answered yet */
+	bool may_pause;                 /* get_recent_address() may return NULL before done, see there */
+	struct timeval pause_end;
 
 	struct {
 		unsigned int version;
@@ -41,7 +46,20 @@ typedef struct address_cache_t {
 } address_cache_t;
 
 void add_recent_address(address_cache_t *cache, const sockaddr_t *sa);
+void add_connection_address(address_cache_t *cache, const struct connection_t *c);
+
+/* The next address, NULL after the last one. Never waits: a name that was not answered yet gives its
+   last good answer, or is passed over. With may_pause it first gets a short moment, so that a new
+   address is dialled and not the old one, and a name above a number in the hosts file before that
+   number: then this returns NULL although cache->done is not set. Call it again when there is an
+   answer, or at cache->pause_end. */
 const sockaddr_t *get_recent_address(address_cache_t *cache);
+
+/* Is a name in an Address line of this node asked and not answered yet? *asked: when the last of them was */
+bool node_names_open(const struct node_t *node, struct timeval *asked);
+
+/* Does an Address line of this node say this, as its hosts file is now? */
+bool node_has_address_line(const struct node_t *node, const char *address, const char *port);
 
 void close_address_cache(address_cache_t *cache);
 address_cache_t *open_address_cache(node_t *node) ATTR_DEALLOCATOR(close_address_cache);

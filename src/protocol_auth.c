@@ -44,7 +44,6 @@
 #include "random.h"
 #include "compression.h"
 #include "proxy.h"
-#include "address_cache.h"
 
 #include "ed25519/sha512.h"
 #include "keys.h"
@@ -113,6 +112,18 @@ bool send_id(connection_t *c) {
 			return false;
 		}
 
+	/* A hole punch connection tells the other end so: it may have accepted us on its
+	   listening socket, but must choose its role by name, as we do (see id_h).
+	   An old tincd's sscanf() stops before the extra word. */
+	if(c->status.punch_dialled) {
+		return send_request(c, "%d %s %d.%d punch", ID, myself->connection->name, myself->connection->protocol_major, minor);
+	}
+
+	/* A PathOrder re-check: this connection replaces our live one with the peer (see ack_h) */
+	if(c->status.path_dial && c->outgoing) {
+		return send_request(c, "%d %s %d.%d path", ID, myself->connection->name, myself->connection->protocol_major, minor);
+	}
+
 	return send_request(c, "%d %s %d.%d", ID, myself->connection->name, myself->connection->protocol_major, minor);
 }
 
@@ -155,11 +166,11 @@ static bool finalize_invitation(connection_t *c, const char *data, uint16_t len)
 		node_add(c->node);
 	}
 
-	if(!c->node->address_cache) {
-		c->node->address_cache = open_address_cache(c->node);
-	}
-
-	add_recent_address(c->node->address_cache, &c->address);
+	// The invitation is accepted: say so before the script runs. tincd waits for the script, so
+	// the answer would come after it, or never: if it takes longer than PingTimeout, the first
+	// thing tincd does afterwards is to drop this connection as one that did not authenticate.
+	sptps_send_record(&c->sptps, 2, data, 0);
+	flush_meta(c);
 
 	// Call invitation-accepted script
 	environment_t env;
@@ -178,7 +189,6 @@ static bool finalize_invitation(connection_t *c, const char *data, uint16_t len)
 
 	environment_exit(&env);
 
-	sptps_send_record(&c->sptps, 2, data, 0);
 	return true;
 }
 
@@ -311,13 +321,35 @@ static bool receive_invitation_sptps(void *handle, uint8_t type, const void *dat
 	return true;
 }
 
+/* Who starts the SPTPS handshake. Normally the end that dialled; in a TCP hole punch both
+   ends dialled (or one end cannot tell whether its NAT made the peer's SYN look incoming),
+   so the node with the smaller name starts. */
+static bool meta_initiator(const connection_t *c) {
+	if(c->status.punch) {
+		return strcmp(myself->name, c->name) < 0;
+	}
+
+	return c->outgoing != NULL;
+}
+
 bool id_h(connection_t *c, const char *request) {
 	char name[MAX_STRING_SIZE];
+	char flag[8] = "";
 
-	if(sscanf(request, "%*d " MAX_STRING " %2d.%3d", name, &c->protocol_major, &c->protocol_minor) < 2) {
+	if(sscanf(request, "%*d " MAX_STRING " %2d.%3d %7s", name, &c->protocol_major, &c->protocol_minor, flag) < 2) {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Got bad %s from %s (%s)", "ID", c->name,
 		       c->hostname);
 		return false;
+	}
+
+	/* The peer dialled this connection for a TCP hole punch (see send_id) */
+	if(!strcmp(flag, "punch")) {
+		c->status.punch = true;
+	}
+
+	/* The peer dialled this connection to move our meta connection to a better family (PathOrder) */
+	if(!strcmp(flag, "path")) {
+		c->status.path_dial = true;
 	}
 
 	/* Check if this is a control connection */
@@ -335,6 +367,11 @@ bool id_h(connection_t *c, const char *request) {
 		}
 
 		return send_request(c, "%d %d %d", ACK, TINC_CTL_VERSION_CURRENT, getpid());
+	}
+
+	if(c->status.control_only) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Got an ID that is not a control connection's on the control socket");
+		return false;
 	}
 
 	if(name[0] == '?') {
@@ -392,7 +429,7 @@ bool id_h(connection_t *c, const char *request) {
 
 	/* If this is an outgoing connection, make sure we are connected to the right host */
 
-	if(c->outgoing) {
+	if(c->outgoing || c->status.punch_dialled) {
 		if(strcmp(c->name, name)) {
 			logger(DEBUG_ALWAYS, LOG_ERR, "Peer %s is %s instead of %s", c->hostname, name,
 			       c->name);
@@ -444,6 +481,18 @@ bool id_h(connection_t *c, const char *request) {
 		/* Ignore failures if no key known yet */
 	}
 
+	/* TCPPassive = no: we don't take this node's own meta connection.
+	   A hole punch we dialled ourselves is our own connection, like an outgoing one. */
+	if(!c->outgoing && !c->status.punch_dialled) {
+		bool passive = addr_knob_default[KNOB_TCP_PASSIVE];
+		get_config_bool(lookup_config(c->config_tree, "TCPPassive"), &passive);
+
+		if(!passive) {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "Peer %s (%s) is not allowed to connect to us (TCPPassive = no)", c->name, c->hostname);
+			return false;
+		}
+	}
+
 	if(c->protocol_minor && !ecdsa_active(c->ecdsa)) {
 		c->protocol_minor = 1;
 	}
@@ -456,9 +505,16 @@ bool id_h(connection_t *c, const char *request) {
 		return false;
 	}
 
+	/* Only SPTPS lets the names choose the roles; the legacy handshake follows who dialled */
+	if(c->status.punch && c->protocol_minor < 2) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Peer %s (%s) cannot use a TCP hole punch connection without its Ed25519 key", c->name, c->hostname);
+		return false;
+	}
+
 	c->allow_request = METAKEY;
 
-	if(!c->outgoing) {
+	/* A hole punch we dialled already sent our ID when the connect() finished */
+	if(!c->outgoing && !c->status.punch_dialled) {
 		send_id(c);
 	}
 
@@ -467,8 +523,9 @@ bool id_h(connection_t *c, const char *request) {
 
 		const size_t labellen = 25 + strlen(myself->name) + strlen(c->name);
 		char *label = alloca(labellen);
+		bool initiator = meta_initiator(c);
 
-		if(c->outgoing) {
+		if(initiator) {
 			snprintf(label, labellen, "tinc TCP key expansion %s %s", myself->name, c->name);
 		} else {
 			snprintf(label, labellen, "tinc TCP key expansion %s %s", c->name, myself->name);
@@ -476,11 +533,13 @@ bool id_h(connection_t *c, const char *request) {
 
 		sptps_params_t params = {
 			.handle = c,
-			.initiator = c->outgoing,
+			.initiator = initiator,
+			.preferred_suite = sptps_preferred_suite,
+			.cipher_suites = sptps_cipher_suites,
 			.mykey = myself->connection->ecdsa,
 			.hiskey = c->ecdsa,
 			.label = label,
-			.labellen = sizeof(label),
+			.labellen = SPTPS_LABEL_LEN,
 			.send_data = send_meta_sptps,
 			.receive_record = receive_meta_sptps,
 		};
@@ -885,6 +944,8 @@ bool send_ack(connection_t *c) {
 		get_config_int(lookup_config(&config_tree, "Weight"), &c->estimated_weight);
 	}
 
+	c->ack_sent = true;
+
 	return send_request(c, "%d %s %d %x", ACK, myport.udp, c->estimated_weight, (c->options & 0xffffff) | (experimental ? (PROT_MINOR << 24) : 0));
 }
 
@@ -976,6 +1037,7 @@ bool ack_h(connection_t *c, const char *request) {
 	uint32_t options;
 	node_t *n;
 	bool choice;
+	bool moved = false;
 
 	if(sscanf(request, "%*d " MAX_STRING " %d %x", hisport, &weight, &options) != 3) {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Got bad %s from %s (%s)", "ACK", c->name,
@@ -991,18 +1053,52 @@ bool ack_h(connection_t *c, const char *request) {
 		n = new_node(c->name);
 		node_add(n);
 	} else {
-		if(n->connection) {
+		if(n->connection && c->status.path_dial && n->connection->edge) {
+			/* PathOrder: the same peer moves our live meta connection to this one. The edge
+			   is replaced in one step (no graph run in between), so the peer and the nodes
+			   behind it stay reachable and keep their keys. The end that dialled leaves the
+			   old connection for the other end to close (path_retire), so that neither end
+			   sees it drop while the other still uses it. */
+			connection_t *old = n->connection;
+			moved = !c->outgoing;                   /* the end that dials is the one that has moved */
+			c->up_since = old->up_since;
+			logger(DEBUG_CONNECTIONS, LOG_INFO, "The meta connection with %s moves from %s to %s", c->name, old->hostname, c->hostname);
+
+			if(old->outgoing) {
+				c->outgoing = old->outgoing;
+				old->outgoing = NULL;
+			}
+
+			edge_del(old->edge);
+			old->edge = NULL;
+			n->connection = NULL;
+			old->last_ping_time = now.tv_sec;       /* the peer has PingTimeout to close it */
+
+			if(c->outgoing) {
+				path_retire(n, old);
+			} else {
+				terminate_connection(old, false);
+			}
+		} else if(n->connection) {
 			/* Oh dear, we already have a connection to this node. */
 			logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Established a second connection with %s (%s), closing old connection", n->connection->name, n->connection->hostname);
 
 			if(n->connection->outgoing) {
-				if(c->outgoing) {
+				/* A PathOrder re-check dial shares the old connection's outgoing_t */
+				if(c->outgoing && c->outgoing != n->connection->outgoing) {
 					logger(DEBUG_ALWAYS, LOG_WARNING, "Two outgoing connections to the same node!");
 				} else {
 					c->outgoing = n->connection->outgoing;
 				}
 
 				n->connection->outgoing = NULL;
+			}
+
+			/* If the peer's dial and ours crossed, the peer may be closing this one right now,
+			   as we close the other: then do not dial again at once (terminate_connection()).
+			   A hole punch has its own rule for which connection stays. */
+			if(!c->status.punch && !n->connection->status.punch) {
+				c->replaced_other = now.tv_sec;
 			}
 
 			terminate_connection(n->connection, false);
@@ -1013,6 +1109,35 @@ bool ack_h(connection_t *c, const char *request) {
 
 	n->connection = c;
 	c->node = n;
+
+	if(!c->up_since) {
+		c->up_since = now.tv_sec;
+	}
+
+	/* A hole punch connection came without an outgoing_t. If we have one for this node
+	   (ConnectTo or AutoConnect), let this connection carry it: when the connection
+	   drops, the outgoing retries at once, as for any connection we made. */
+	if(c->status.punch && !c->outgoing) {
+		for list_each(outgoing_t, outgoing, &outgoing_list) {
+			if(outgoing->node != n) {
+				continue;
+			}
+
+			/* A dial still in progress for the same outgoing_t must not retry it too */
+			for list_each(connection_t, other, &connection_list) {
+				if(other != c && other->outgoing == outgoing) {
+					other->outgoing = NULL;
+				}
+			}
+
+			timeout_del(&outgoing->ev);
+			outgoing->timeout = 0;
+			c->outgoing = outgoing;
+			break;
+		}
+
+		logger(DEBUG_CONNECTIONS, LOG_NOTICE, "TCP hole punch: direct connection with %s (%s)", c->name, c->hostname);
+	}
 
 	if(!(c->options & options & OPTION_PMTU_DISCOVERY)) {
 		c->options &= ~OPTION_PMTU_DISCOVERY;
@@ -1070,6 +1195,7 @@ bool ack_h(connection_t *c, const char *request) {
 	c->edge->options = c->options;
 
 	edge_add(c->edge);
+	net_change_activated(c);
 
 	/* Notify everyone of the new edge */
 
@@ -1082,6 +1208,10 @@ bool ack_h(connection_t *c, const char *request) {
 	/* Run MST and SSSP algorithms */
 
 	graph();
+
+	if(moved) {
+		moved_peer_here(n, &c->edge->address);
+	}
 
 	return true;
 }

@@ -22,9 +22,12 @@ def run_port0_test(ctx: Test) -> None:
 def init(ctx: Test) -> Tinc:
     """Initialize a node."""
     foo = ctx.node()
+    # a free port per node: a fixed one clashed under load with the previous
+    # subtest's tincd, which may not have exited yet
+    port = foo.randomize_port()
     stdin = f"""
         init {foo}
-        set Port 12345
+        set Port {port}
         set Address localhost
         set DeviceType dummy
         set Mode switch
@@ -67,6 +70,7 @@ def run_invite_test(ctx: Test, start_before_invite: bool) -> None:
         port = foo.start()
 
     log.info("create invitation")
+    first_port = foo.port
     foo_invite, _ = foo.cmd("invite", bar.name)
     assert foo_invite
     foo_invite = foo_invite.strip()
@@ -74,7 +78,7 @@ def run_invite_test(ctx: Test, start_before_invite: bool) -> None:
     if not start_before_invite:
         foo.cmd("set", "Port", "0")
         port = foo.start()
-        foo_invite = foo_invite.replace(":12345/", f":{port}/")
+        foo_invite = foo_invite.replace(f":{first_port}/", f":{port}/")
 
     log.info("join second node with %s", foo_invite)
     bar.cmd("join", foo_invite)

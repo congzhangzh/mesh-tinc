@@ -24,6 +24,7 @@
 
 extern bool init_control(void);
 extern void exit_control(void);
+
 extern char controlcookie[];
 
 #endif

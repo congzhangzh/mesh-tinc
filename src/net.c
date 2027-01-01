@@ -22,6 +22,7 @@
 
 #include "system.h"
 
+#include "address_cache.h"
 #include "autoconnect.h"
 #include "conf_net.h"
 #include "conf.h"
@@ -83,7 +84,19 @@ void purge(void) {
 					return;
 				}
 
-			if(!autoconnect && (!strictsubnets || !n->subnet_tree.head))
+			/* An outgoing connection (ConnectTo) keeps a pointer to its node: freeing
+			   it would leave the next dial of that outgoing on freed memory (a dial in
+			   progress when purge runs fails later into do_outgoing_connection()) */
+			bool dialled = false;
+
+			for list_each(outgoing_t, o, &outgoing_list) {
+				if(o->node == n) {
+					dialled = true;
+					break;
+				}
+			}
+
+			if(!dialled && !autoconnect && (!strictsubnets || !n->subnet_tree.head))
 				/* in strictsubnets mode do not delete nodes with subnets */
 			{
 				node_del(n);
@@ -108,6 +121,23 @@ void tarpit(int fd) {
 	}
 }
 
+/* Whether the peer of this connection is setting up another one to us. It closes the old one as
+   soon as the new one is ready at its end, and that is a moment before it is ready at ours. */
+static bool peer_is_connecting(const connection_t *c) {
+	for list_each(connection_t, other, &connection_list) {
+		if(other == c || other->node || other->outgoing || other->allow_request != ACK || strcmp(other->name, c->node->name)) {
+			continue;
+		}
+
+		/* Its name is only a claim until the handshake is done. With SPTPS allow_request is ACK before that. */
+		if(other->protocol_minor < 2 || other->sptps.instate) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /*
   Terminate a connection:
   - Mark it as inactive
@@ -117,6 +147,11 @@ void tarpit(int fd) {
 */
 void terminate_connection(connection_t *c, bool report) {
 	logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Closing connection with %s (%s)", c->name, c->hostname);
+	bool was_up = c->edge;
+
+	if(was_up) {
+		neighbour_connection_lost(c);
+	}
 
 	if(c->node) {
 		if(c->node->connection == c) {
@@ -153,12 +188,44 @@ void terminate_connection(connection_t *c, bool report) {
 	}
 
 	outgoing_t *outgoing = c->outgoing;
+	bool path_dial = c->status.path_dial;   /* read before connection_del() frees c */
+	bool peer_connecting = c->node && peer_is_connecting(c);
+	bool crossed = peer_connecting || (c->replaced_other && now.tv_sec - c->replaced_other < CROSSED_TIME);
+	bool worked = was_up && !crossed && c->up_since && now.tv_sec - c->up_since >= WORKED_TIME;
 	connection_del(c);
 
 	/* Check if this was our outgoing connection */
 
-	if(outgoing) {
-		do_outgoing_connection(outgoing);
+	/* A PathOrder re-check dial that failed: the meta connection it would have replaced is still
+	   up and carries the same outgoing, which dials again when that one is lost. In every other
+	   case an outgoing dials again (or waits for its retry): it is never left without either. */
+	bool dialling = false;
+
+	for list_each(connection_t, other, &connection_list) {
+		/* net_change.c dialled beside this one already: that dial goes on, and dials again if it fails */
+		dialling |= was_up && outgoing && other->beside && other->outgoing == outgoing && !other->node;
+	}
+
+	if(!dialling && outgoing && !(path_dial && outgoing->node->connection && outgoing->node->connection->outgoing == outgoing)) {
+		if(crossed && !outgoing->node->connection) {
+			retry_outgoing_crossed(outgoing, peer_connecting);
+		} else {
+			if(was_up) {
+				/* This is not a dial that failed. Go on behind the address that was in use, or with the
+				   Address lines if the list was at its end (a late address, or the peer dialled). */
+				outgoing->tried.count = outgoing->late.count = 0;
+				outgoing->late_only = outgoing->failed = false;
+				outgoing->node->address_cache->done = false;
+				outgoing->node->address_cache->dont_ask = false;
+			}
+
+			if(worked) {
+				outgoing->lost = now.tv_sec;
+				outgoing->quick = QUICK_ROUNDS;
+			}
+
+			do_outgoing_connection(outgoing);
+		}
 	}
 
 #ifndef HAVE_WINDOWS
@@ -226,6 +293,11 @@ static void timeout_handler(void *data) {
 			continue;
 		}
 
+		// Time a new connection at once: the next PING is up to PingInterval away
+		if(c->edge && !c->ping_rtt && !timerisset(&c->ping_sent)) {
+			send_rtt_ping(c);
+		}
+
 		// Bail out early if we haven't reached the ping timeout for this node yet
 		if(c->last_ping_time + pingtimeout > now.tv_sec) {
 			continue;
@@ -237,7 +309,7 @@ static void timeout_handler(void *data) {
 				logger(DEBUG_CONNECTIONS, LOG_WARNING, "Timeout while connecting to %s (%s)", c->name, c->hostname);
 			} else {
 				logger(DEBUG_CONNECTIONS, LOG_WARNING, "Timeout from %s (%s) during authentication", c->name, c->hostname);
-				c->status.tarpit = true;
+				c->status.tarpit = !c->node;    /* with a node: it was replaced, and the peer did not close it */
 			}
 
 			terminate_connection(c, c->edge);
@@ -260,6 +332,8 @@ static void timeout_handler(void *data) {
 		}
 	}
 
+	net_change_tick();
+	neighbour_link_tick();
 	timeout_set(data, &(struct timeval) {
 		1, jitter()
 	});
@@ -294,6 +368,16 @@ static void periodic_handler(void *data) {
 
 	if(autoconnect && node_tree.count > 1) {
 		do_autoconnect();
+	}
+
+	/* UDPKeepalive: keep idle UDP paths (and the NAT mappings on them) alive */
+
+	udp_keepalive_all();
+
+	/* After a key renewal the previous data key is kept for a moment: not longer, even if no data comes */
+
+	for splay_each(node_t, n, &node_tree) {
+		sptps_forget_old_key(&n->sptps);
 	}
 
 	timeout_set(data, &(struct timeval) {
@@ -367,7 +451,7 @@ int reload_configuration(void) {
 		n->status.has_address = false;
 	}
 
-	load_all_nodes();
+	load_all_nodes(false);
 
 	if(strictsubnets) {
 		for splay_each(subnet_t, subnet, &subnet_tree) {
@@ -443,6 +527,12 @@ int reload_configuration(void) {
 			continue;
 		}
 
+		/* An incoming connection that has not sent its ID yet is still "<unknown>": it has
+		   no host config file to check, so a reload must not close it mid-handshake. */
+		if(!check_id(c->name)) {
+			continue;
+		}
+
 		snprintf(fname, sizeof(fname), "%s" SLASH "hosts" SLASH "%s", confbase, c->name);
 		struct stat s;
 
@@ -461,6 +551,7 @@ void retry(void) {
 	/* Reset the reconnection timers for all outgoing connections */
 	for list_each(outgoing_t, outgoing, &outgoing_list) {
 		outgoing->timeout = 0;
+		outgoing->failed = false;       /* if it is dialling a late address: do not wait for the old time after that */
 
 		if(outgoing->ev.cb)
 			timeout_set(&outgoing->ev, &(struct timeval) {
@@ -470,7 +561,7 @@ void retry(void) {
 
 	/* Check for outgoing connections that are in progress, and reset their ping timers */
 	for list_each(connection_t, c, &connection_list) {
-		if(c->outgoing && !c->node) {
+		if(c->outgoing && !c->node && !c->beside) {
 			c->last_ping_time = 0;
 		}
 	}
@@ -479,6 +570,9 @@ void retry(void) {
 	timeout_set(&pingtimer, &(struct timeval) {
 		0, 0
 	});
+
+	/* And see if the connections we have are still alive */
+	network_changed();
 }
 
 /*
@@ -492,6 +586,7 @@ int main_loop(void) {
 	timeout_add(&periodictimer, periodic_handler, &periodictimer, &(struct timeval) {
 		0, 0
 	});
+	net_change_start();
 
 #ifndef HAVE_WINDOWS
 	signal_t sighup = {0};
@@ -520,6 +615,7 @@ int main_loop(void) {
 	signal_del(&sigalrm);
 #endif
 
+	net_change_stop();
 	timeout_del(&periodictimer);
 	timeout_del(&pingtimer);
 

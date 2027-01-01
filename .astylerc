@@ -2,6 +2,12 @@
 --convert-tabs
 --exclude=subprojects
 --exclude=build
+--exclude=src/sptps_keypair.c
+--exclude=src/upnp.c
+--exclude=src/utils.c
+--exclude=src/utils.h
+--exclude=src/ed25519/ge.c
+--exclude=test/unit/test_fs.c
 --ignore-exclude-errors
 --add-braces
 --break-blocks

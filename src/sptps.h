@@ -39,6 +39,9 @@ static const size_t SPTPS_HEADER = 3;
 static const size_t SPTPS_DATAGRAM_OVERHEAD = 21;
 static const size_t SPTPS_DATAGRAM_HEADER = 5;
 
+// Seconds a datagram session still accepts the previous key after a key renewal
+#define SPTPS_OLD_KEY_TIME 10
+
 typedef bool (*send_data_t)(void *handle, uint8_t type, const void *data, size_t len);
 typedef bool (*receive_record_t)(void *handle, uint8_t type, const void *data, uint16_t len);
 
@@ -84,8 +87,21 @@ enum {
 enum {
 	SPTPS_CHACHA_POLY1305 = 0,
 	SPTPS_AES256_GCM = 1,
-	SPTPS_ALL_CIPHER_SUITES = 0x3,
 };
+
+// The suites this build can run: AES-256-GCM needs OpenSSL.
+#ifdef HAVE_OPENSSL
+#define SPTPS_ALL_CIPHER_SUITES 0x3
+#else
+#define SPTPS_ALL_CIPHER_SUITES 0x1
+#endif
+
+// Bytes of the label that tincd signs and uses for the keys. The labels are "tinc UDP key expansion", or
+// TCP, and the names of both nodes, but the code that came with the cipher suites passed the size of a
+// pointer as their length: only "tinc UDP" or "tinc TCP" counts, and the names do not (the two public
+// keys do, by the signatures). Both ends must use the same bytes, so this cannot change without a new
+// version of the handshake. A fixed number gives a 32-bit build the same 8 bytes.
+#define SPTPS_LABEL_LEN 8
 
 typedef struct sptps_params {
 	void *handle;
@@ -117,11 +133,15 @@ typedef struct sptps {
 
 	bool instate;
 	void *incipher;
+	void *next_incipher;            // Datagram mode: the peer's new key, from its SIG until its ACK
+	void *old_incipher;             // Datagram mode: the peer's previous key, for a while after its ACK
+	time_t old_incipher_since;
 	uint32_t inseqno;
 	uint32_t received;
 	unsigned int replaywin;
 	unsigned int farfuture;
 	uint8_t *late;
+	bool outside_window;            // Datagram mode: the last datagram was refused, but only by the replay window
 
 	bool outstate;
 	void *outcipher;
@@ -147,10 +167,14 @@ extern void sptps_log_quiet(sptps_t *s, int s_errno, const char *format, va_list
 extern void sptps_log_stderr(sptps_t *s, int s_errno, const char *format, va_list ap) ATTR_FORMAT(printf, 3, 0);
 extern void (*sptps_log)(sptps_t *s, int s_errno, const char *format, va_list ap) ATTR_FORMAT(printf, 3, 0);
 extern bool sptps_start(sptps_t *s, const struct sptps_params *params);
+extern const char *sptps_cipher_suite_name(uint8_t suite) ATTR_WARN_UNUSED;
+extern bool sptps_cipher_suite_parse(const char *name, uint8_t *suite) ATTR_WARN_UNUSED;
 extern bool sptps_stop(sptps_t *s);
 extern bool sptps_send_record(sptps_t *s, uint8_t type, const void *data, uint16_t len);
 extern size_t sptps_receive_data(sptps_t *s, const void *data, size_t len);
 extern bool sptps_force_kex(sptps_t *s);
 extern bool sptps_verify_datagram(sptps_t *s, const void *data, size_t len);
+extern void sptps_forget_old_key(sptps_t *s);
+extern bool sptps_has_old_key(sptps_t *s);
 
 #endif

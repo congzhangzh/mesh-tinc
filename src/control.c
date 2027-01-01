@@ -145,7 +145,75 @@ bool control_h(connection_t *c, const char *request) {
 	}
 }
 
+/* What this tincd made, and so has to remove. If it refuses to start, they may belong to another tincd that runs. */
+static bool made_pidfile = false;
+
+#ifndef HAVE_WINDOWS
+static bool made_socket = false;
+
+static bool init_unix_socket(void) {
+	int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+	if(unix_fd < 0) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Could not create UNIX socket: %s", sockstrerror(sockerrno));
+		return false;
+	}
+
+	struct sockaddr_un sa_un = {
+		.sun_family = AF_UNIX,
+	};
+
+	if(strlen(unixsocketname) >= sizeof(sa_un.sun_path)) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "UNIX socket filename %s is too long!", unixsocketname);
+		close(unix_fd);
+		return false;
+	}
+
+	strncpy(sa_un.sun_path, unixsocketname, sizeof(sa_un.sun_path));
+
+	if(connect(unix_fd, (struct sockaddr *)&sa_un, sizeof(sa_un)) >= 0) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "UNIX socket %s is still in use!", unixsocketname);
+		close(unix_fd);
+		return false;
+	}
+
+	unlink(unixsocketname);
+
+	mode_t mask = umask(0);
+	umask(mask | 077);
+	int result = bind(unix_fd, (struct sockaddr *)&sa_un, sizeof(sa_un));
+	umask(mask);
+
+	if(result < 0) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Could not bind UNIX socket to %s: %s", unixsocketname, sockstrerror(sockerrno));
+		close(unix_fd);
+		return false;
+	}
+
+	if(listen(unix_fd, 3) < 0) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Could not listen on UNIX socket %s: %s", unixsocketname, sockstrerror(sockerrno));
+		unlink(unixsocketname);
+		close(unix_fd);
+		return false;
+	}
+
+	io_add(&unix_socket, handle_new_unix_connection, &unix_socket, unix_fd, IO_READ);
+	made_socket = true;
+
+	return true;
+}
+#endif
+
 bool init_control(void) {
+#ifndef HAVE_WINDOWS
+
+	/* First: if the socket is in use, the pid file belongs to another tincd, too */
+	if(!init_unix_socket()) {
+		return false;
+	}
+
+#endif
+
 	randomize(controlcookie, sizeof(controlcookie) / 2);
 	bin2hex(controlcookie, controlcookie, sizeof(controlcookie) / 2);
 
@@ -183,59 +251,25 @@ bool init_control(void) {
 		return false;
 	}
 
-#ifndef HAVE_WINDOWS
-	int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-
-	if(unix_fd < 0) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "Could not create UNIX socket: %s", sockstrerror(sockerrno));
-		return false;
-	}
-
-	struct sockaddr_un sa_un = {
-		.sun_family = AF_UNIX,
-	};
-
-	if(strlen(unixsocketname) >= sizeof(sa_un.sun_path)) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "UNIX socket filename %s is too long!", unixsocketname);
-		return false;
-	}
-
-	strncpy(sa_un.sun_path, unixsocketname, sizeof(sa_un.sun_path));
-
-	if(connect(unix_fd, (struct sockaddr *)&sa_un, sizeof(sa_un)) >= 0) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "UNIX socket %s is still in use!", unixsocketname);
-		return false;
-	}
-
-	unlink(unixsocketname);
-
-	mode_t mask = umask(0);
-	umask(mask | 077);
-	int result = bind(unix_fd, (struct sockaddr *)&sa_un, sizeof(sa_un));
-	umask(mask);
-
-	if(result < 0) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "Could not bind UNIX socket to %s: %s", unixsocketname, sockstrerror(sockerrno));
-		return false;
-	}
-
-	if(listen(unix_fd, 3) < 0) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "Could not listen on UNIX socket %s: %s", unixsocketname, sockstrerror(sockerrno));
-		return false;
-	}
-
-	io_add(&unix_socket, handle_new_unix_connection, &unix_socket, unix_fd, IO_READ);
-#endif
+	made_pidfile = true;
 
 	return true;
 }
 
 void exit_control(void) {
 #ifndef HAVE_WINDOWS
-	unlink(unixsocketname);
-	io_del(&unix_socket);
-	close(unix_socket.fd);
+
+	if(made_socket) {
+		made_socket = false;
+		unlink(unixsocketname);
+		io_del(&unix_socket);
+		close(unix_socket.fd);
+	}
+
 #endif
 
-	unlink(pidfilename);
+	if(made_pidfile) {
+		made_pidfile = false;
+		unlink(pidfilename);
+	}
 }

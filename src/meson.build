@@ -90,6 +90,7 @@ check_functions = [
   'gettimeofday',
   'memset_s',
   'mlockall',
+  'posix_spawn',
   'putenv',
   'strsignal',
   'unsetenv',
@@ -156,11 +157,18 @@ src_tincd = [
   'event.c',
   'graph.c',
   'meta.c',
+  'moved_peer.c',
   'multicast_device.c',
   'net.c',
   'net_packet.c',
+  'net_change.c',
+  'neighbour_link.c',
   'net_setup.c',
   'net_socket.c',
+  'lookup.c',
+  'loss.c',
+  'relay_choice.c',
+  'path_order.c',
   'node.c',
   'process.c',
   'protocol.c',
@@ -173,6 +181,7 @@ src_tincd = [
   'raw_socket_device.c',
   'route.c',
   'subnet.c',
+  'tcp_holepunch.c',
 ]
 
 src_event_select = files('event_select.c')
@@ -190,6 +199,8 @@ deps_tincd = [cc.find_library('m', required: false)]
 
 if os_name != 'windows'
   src_lib_common += 'random.c'
+  # lookup.c and upnp.c
+  deps_tincd += dependency('threads', static: static)
 endif
 
 if os_name in ['linux', 'android']
@@ -260,10 +271,7 @@ if not opt_miniupnpc.disabled()
   endif
   if dep_miniupnpc.found()
     src_tincd += 'upnp.c'
-    deps_tincd += [
-      dependency('threads', static: static),
-      dep_miniupnpc,
-    ]
+    deps_tincd += dep_miniupnpc
     if static
       cc_flags_tincd += '-DMINIUPNP_STATICLIB'
     endif

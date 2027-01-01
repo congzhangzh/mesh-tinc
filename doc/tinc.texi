@@ -844,6 +844,7 @@ other comments are between square brackets.
 This option affects the address family of listening and outgoing sockets.
 If any is selected, then depending on the operating system
 both IPv4 and IPv6 or just IPv6 listening sockets will be created.
+A PathOrder in tinc.conf replaces it (see PathOrder).
 
 @cindex AutoConnect
 @item AutoConnect = <yes|no> (yes)
@@ -898,6 +899,12 @@ otherwise tinc won't know what to do with them.
 Note that global broadcast addresses (MAC ff:ff:ff:ff:ff:ff, IPv4 255.255.255.255),
 as well as multicast space (IPv4 224.0.0.0/4, IPv6 ff00::/8)
 are always considered broadcast addresses and don't need to be declared.
+
+@cindex CipherSuites
+@item CipherSuites = <@var{suite}> [<@var{suite}> ...] (all)
+The cipher suites this node allows for SPTPS sessions (meta connections and UDP).
+Known suites are @samp{chacha20-poly1305} and @samp{aes-256-gcm}; @samp{all} allows every suite.
+Two nodes with no suite in common cannot connect.
 
 @cindex ConnectTo
 @item ConnectTo = <@var{name}>
@@ -1031,6 +1038,8 @@ packets for nodes for which we do not have a meta connection with are also dropp
 @cindex Ed25519PrivateKeyFile
 @item Ed25519PrivateKeyFile = <@var{path}> (@file{@value{sysconfdir}/tinc/@var{netname}/ed25519_key.priv})
 The file in which the private Ed25519 key of this tinc daemon resides.
+If this file is there but no usable key can be read from it, or if this variable names a file that does not exist,
+tincd does not start, even if there is an RSA key.
 
 @cindex Forwarding
 @item Forwarding = <off|internal|kernel> (internal) [experimental]
@@ -1047,11 +1056,13 @@ Incoming packets that are meant for another node are forwarded by tinc internall
 This is the default mode, and unless you really know you need another forwarding mode, don't change it.
 
 @item kernel
-Incoming packets using the legacy protocol are always sent to the TUN/TAP device,
+Incoming packets that this node can open are always sent to the TUN/TAP device,
 even if the packets are not for the local node.
 This is less efficient, but allows the kernel to apply its routing and firewall rules on them,
 and can also help debugging.
-Incoming packets using the SPTPS protocol are dropped, since they are end-to-end encrypted.
+With the SPTPS protocol these are the packets another node sent to this one;
+packets between two other nodes are end-to-end encrypted, and tinc forwards them as they are.
+Broadcast and multicast packets are not forwarded to the nodes behind this one.
 @end table
 
 @cindex FWMark
@@ -1166,10 +1177,42 @@ In that case, invalid characters will be converted to underscores.
 If Name is $HOST, but no such environment variable exist,
 the hostname will be read using the gethostname() system call.
 
+@cindex NeighbourLink
+@item NeighbourLink = <yes | no> (yes)
+tinc sends to a node only while the connections of the network lead to it.
+If all the computers of a home connect to centers outside, and the line of that home fails,
+they would lose each other too, though they reach each other directly by UDP.
+So if the connections to all centers are lost, or do not answer, tinc dials the nodes in the same home
+(at a private address) that it would lose with them.
+
+Only a node with a ConnectTo does so, and only a node that has just answered a UDP probe is dialled,
+so that a stranger with the same address in another network does not learn our name.
+The connection is closed again when both ends have had a center for a minute;
+if it is needed again soon, it stays longer the next time.
+Where the operating system does not tell tinc about changes of the network (on all but Linux),
+a node that is lost before there was a doubt is not dialled.
+All computers of the home should run a version that knows this option.
+One with an older version accepts such a connection, but if it is the first to notice that the center is gone,
+it can stay lost until the center is back.
+If the two ends have no center in common, the connection stays.
+Not done through a proxy or with TunnelServer.
+
 @cindex PingInterval
 @item PingInterval = <@var{seconds}> (60)
 The number of seconds of inactivity that tinc will wait before sending a
 probe to the other end.
+On Linux tinc does not wait for that after a change of the network: when its packets
+to a neighbour go another way than before, or a cable or Wi-Fi link is back, it probes
+the neighbour at once, and makes a new connection beside the old one, in case that is dead.
+It also dials a neighbour again, beside the connection it has, when that one has not acknowledged anything
+for 2 seconds although data was sent: the neighbour can be on another network now. Not through a proxy.
+
+@cindex PreferredCipherSuite
+@item PreferredCipherSuite = <@var{suite}> (chacha20-poly1305)
+The SPTPS cipher suite this node prefers. When two nodes prefer different suites
+that both allow, the one with the lowest number wins (chacha20-poly1305 before aes-256-gcm),
+so to use @samp{aes-256-gcm} both ends must prefer it, or one end must allow only it.
+@samp{aes-256-gcm} is much faster on CPUs with AES instructions.
 
 @cindex PingTimeout
 @item PingTimeout = <@var{seconds}> (5)
@@ -1226,6 +1269,12 @@ Executes the given command which should set up the outgoing connection.
 The environment variables @env{NAME}, @env{NODE}, @env{REMOTEADDRES} and @env{REMOTEPORT} are available.
 @end table
 
+@cindex PunchAddress
+@item PunchAddress = <@var{IPv6 address}> [experimental]
+The IPv6 address to offer in a TCP hole punch (see TCPHolePunch) instead of the global
+IPv6 addresses found on the interfaces. May be given up to three times; for a stable
+address of a host whose other addresses change, or for testing.
+
 @cindex ReplayWindow
 @item ReplayWindow = <bytes> (32)
 This is the size of the replay tracking window for each remote node, in bytes.
@@ -1245,6 +1294,29 @@ present in the host config files in the local
 Subnets learned via connections to other nodes and which are not
 present in the local host config files are ignored.
 
+@cindex TCPHolePunch
+@item TCPHolePunch = <yes|no> (no) [experimental]
+When set to yes, every outgoing meta connection is made from the port tinc listens on,
+so a NAT router that keeps ports shows all other nodes the same public port for this node.
+When tinc cannot dial a node it wants a meta connection with,
+or when the node's DirectPath asks for it,
+it asks that node, through the other nodes, to dial back at the same moment:
+the two connection attempts cross in the NAT routers and become one direct TCP connection.
+Both nodes need this option. It works through NAT routers that silently drop
+unexpected connection attempts, not through ones that answer them with a reset,
+and not through NAT routers that give every destination another port.
+It is not available on Windows. Changing it takes effect at the next restart.
+Without this option tinc dials the addresses it remembers of a ConnectTo node again in every round of attempts;
+with it, possibly only in the first round after the connection was lost, so if the name in that node's Address
+cannot always be looked up, add an Address line with its IP address.
+
+With a node that DirectPath names, the request and the answer also carry up to three of
+each node's global IPv6 addresses (not link-local, not unique local, none on a tunnel
+interface; temporary ones only if there is nothing else), and only while tinc listens on IPv6.
+IPv6 has no NAT, so both nodes dial the same address pairs, one pair every six seconds,
+from their listen port: a stateful IPv6 firewall in front of either one is opened by its own
+outgoing connection attempt. A node never dials such an address for a node DirectPath does not name.
+
 @cindex TunnelServer
 @item TunnelServer = <yes|no> (no) [experimental]
 When this option is enabled tinc will no longer forward information between other tinc daemons,
@@ -1260,9 +1332,20 @@ tinc always assumes a node is reachable over UDP.
 Note that tinc will never use UDP with nodes that have TCPOnly enabled.
 
 @cindex UDPDiscoveryKeepaliveInterval
-@item UDPDiscoveryKeepaliveInterval = <seconds> (9)
+@item UDPDiscoveryKeepaliveInterval = <seconds> (5)
 The minimum amount of time between sending UDP ping datagrams to check UDP connectivity once it has been established.
 Note that these pings are large, since they are used to verify link MTU as well.
+
+@cindex UDPLossLimit
+@item UDPLossLimit = <percent> (5)
+If at least this much of the data that is sent directly to a node by UDP gets lost on its way,
+and the node can be reached by UDP over both IPv4 and IPv6,
+tinc tries the address family that is not in use with the real data.
+It keeps that one if it loses at most half as much, at least 3 percentage points less, and is not much slower.
+Otherwise it goes back at once.
+The family that comes first in PathOrder gets another trial after 10 minutes, and later once per hour.
+Both nodes must know how to count what gets lost, and PathOrder must be in effect for the node.
+0 switches this off.
 
 @cindex UDPDiscoveryInterval
 @item UDPDiscoveryInterval = <seconds> (2)
@@ -1272,6 +1355,7 @@ The minimum amount of time between sending UDP ping datagrams to try to establis
 @item UDPDiscoveryTimeout = <seconds> (30)
 If tinc doesn't receive any UDP ping replies over the specified interval,
 it will assume UDP communication is broken and will fall back to TCP.
+It does so earlier when ten pings in a row, one per second, get no answer although there is data to send.
 
 @cindex UDPInfoInterval
 @item UDPInfoInterval = <seconds> (5)
@@ -1324,6 +1408,12 @@ If no port is specified, the default Port is used.
 Multiple Address variables can be specified, in which case each address will be
 tried until a working connection has been established.
 
+A hostname is looked up in the background, every time tinc tries the addresses of this host.
+If the answer does not come within 0.3 seconds, tinc goes on with the addresses from the last good
+answer since it was started, if there was one, and with the addresses after this one.
+The attempt does not count as failed within the first second; if the answer comes later, the
+address is tried then (with TCPHolePunch: in the next attempt).
+
 @cindex Cipher
 @item Cipher = <@var{cipher}> (aes-256-cbc)
 The symmetric cipher algorithm used to encrypt UDP packets using the legacy protocol.
@@ -1363,6 +1453,12 @@ The length of the message authentication code used to authenticate UDP packets u
 Can be anything from 0
 up to the length of the digest produced by the digest algorithm.
 This option only affects communication using the legacy protocol.
+
+@cindex NeighbourLink
+@item NeighbourLink = <yes | no> (yes)
+With no, we do not dial this host when a center is lost (see NeighbourLink in the main configuration).
+Good for a phone, which should not become the meeting point of the others.
+This host may still dial us.
 
 @cindex PMTU
 @item PMTU = <@var{mtu}> (1514)
@@ -1438,6 +1534,185 @@ for those who want to run a tinc daemon from behind a masquerading
 firewall, or if UDP packet routing is disabled somehow.
 Setting this options also implicitly sets IndirectData.
 
+Nodes with this option can also reach each other through other nodes.
+For that, every node in between must run this version of tinc or a newer one:
+older versions can drop the packets without a word in the log.
+The nodes at the two ends can be older.
+
+@cindex TCPPassive
+@item TCPPassive = <yes|no> (yes) [experimental]
+When set to no, tinc refuses an incoming meta connection from this host.
+Its own outgoing connections to this host are not affected,
+and the host stays reachable via other nodes.
+In tinc.conf, it sets the default for every host;
+a value in a host configuration file wins.
+Like the other receiving options (TCPPull, UDPPassive and UDPPull),
+it only changes what this node takes in, never what it tells other nodes.
+
+@cindex TCPPull
+@item TCPPull = <yes|no> (yes) [experimental]
+When set to no, tinc makes meta connections to this host only at its Address lines,
+never at addresses from other nodes' edges or from its cache of recently used addresses.
+Without an Address, tinc then never connects to this host itself,
+and AutoConnect skips it.
+In tinc.conf, it sets the default for every host;
+a value in a host configuration file wins.
+
+@cindex UDPAddress
+@item UDPAddress = <@var{IP address}|@var{hostname}> [<port>] [experimental]
+Always send UDP packets for this host to the given address,
+instead of the address tinc learns for it automatically,
+for example to use a port forward on a router that is not part of the VPN.
+This is a local setting: it is only used by the node that has it in its own copy
+of this host configuration file, and it is not passed on to other nodes.
+If a port is given, both the address and the port are fixed.
+If no port is given, only the address is fixed, and the port follows the one tinc learns for this host.
+While UDP packets sent to this address are not answered,
+packets for this host are sent via TCP over the meta connection;
+tinc never falls back to other UDP addresses of this host.
+The meta connection itself still uses Address.
+The address is looked up when tinc starts and every time the configuration is reloaded.
+It should not be the address and port another node itself uses for tinc,
+since packets from both nodes could then be mixed up; tinc logs a warning in that case.
+@code{tinc dump nodes} shows the pinned address as the address of the host,
+and its status has bit 0x2000 set.
+
+@cindex DirectPath
+@item DirectPath = <udp|udp,tcp|tcp,udp|tcp> (udp) [experimental]
+The order in which tinc tries a direct path to this host.
+With udp (the default), tinc only tries UDP, as it always did.
+With udp,tcp, tinc tries UDP first; when UDP to this host is not confirmed
+for 10 seconds while it sends the host data, it asks for a TCP hole punch (TCPHolePunch),
+and its data then goes over that direct connection until UDP works.
+With tcp,udp, tinc asks for a TCP hole punch as soon as it sends the host data,
+and sends its own data to the host over that connection whenever it exists.
+With tcp, tinc sends this host no UDP at all: no probes, it does not answer the host's probes,
+and its own data goes over TCP, over the punched connection or through the next node.
+The option is local: tinc does not tell other nodes about it,
+and packets it relays for other nodes keep their own path.
+Set it on both sides of a pair. A punch needs TCPHolePunch on both nodes.
+It is read from the host configuration file only.
+
+@cindex PathOrder
+@item PathOrder = <@var{entries}> (udp6, udp4, tcp6, tcp4) [experimental]
+The address families and protocols tinc may use, as a list of
+udp4, tcp4, udp6 and tcp6 (any of them, each at most once,
+separated by commas or spaces, in order of preference).
+In tinc.conf (or a file in conf.d) it applies to every node;
+in a host configuration file it applies to that host, and replaces the one in tinc.conf for it.
+What is not listed is not used:
+@itemize
+@item
+a family with no entry is not listened on, not dialled and not sent on
+(addresses from the address cache and from other nodes included);
+@item
+data goes by UDP only in a family with a udp entry; UDP from the host in another family
+is ignored (no answer, no data), so the host stops using it;
+@item
+tinc's own data goes inside a meta connection only of a family with a tcp entry.
+When neither is up, it is dropped and counted, with one log line per host and minute.
+@end itemize
+The meta connection itself is always TCP, on any family the list names.
+Packets tinc relays for other nodes are never dropped for lack of an entry:
+they keep to the families, and go inside the meta connection when no listed protocol is up.
+Accepting data a host sends inside the meta connection is the host's choice, not this list's.
+
+With a PathOrder in tinc.conf, AddressFamily is not read; with a PathOrder for a host,
+that host's DirectPath is not read.
+A list for a host keeps only the families of this node
+(those of the PathOrder in tinc.conf, or else of AddressFamily);
+when none is left, it is ignored with a warning.
+A bad PathOrder never stops tincd: it is logged and ignored.
+Given more than once in tinc.conf and conf.d, the one in conf.d is used and a warning names both.
+A PathOrder in this node's own host file is ignored (it says how others reach this node).
+When none of the listen addresses is in its families, the list is ignored.
+The listening sockets follow a change of families at the next start, not at a reload.
+
+tinc obeys the order: its own data to a host goes on the first entry that is up.
+An entry that is not up yet gets a try of 5 seconds, one at a time, in the order of the list;
+a UDP entry that gets no answer for 15 seconds (or UDPDiscoveryTimeout, if smaller) is down,
+and the data moves to the next entry that is up.
+Every 60 seconds an earlier entry that is down gets another try, so a path that comes back is used again.
+When the data goes on a tcp entry and an earlier tcp entry comes up,
+tinc moves the meta connection to that family (at most once per 60 seconds),
+without the edge disappearing for the other nodes;
+it never replaces a working meta connection while the data goes by UDP.
+Probes go only while tinc has traffic for the host, and only on the entry in use and the ones before it.
+
+With no PathOrder at all (and AddressFamily any, the default), the order in effect is
+@code{udp6, udp4, tcp6, tcp4}.
+A host with an older option set keeps tinc's own rules instead of the default:
+AddressFamily ipv4 or ipv6, a DirectPath other than udp, DataOverTCP, TCPOnly (either side),
+UDPAddress, UDPKeepalive, or any of UDPPull, UDPPassive, TCPPull and TCPPassive.
+An explicit PathOrder still applies with them.
+The old names of the entries (ipv4-udp and the like) are not accepted.
+
+@code{tinc info} shows the list in effect, with where it comes from
+(PathOrder in tinc.conf or in the host file, the default, or what AddressFamily and DirectPath amount to),
+why a list was ignored, and the path tinc's own data to the host uses now
+(for example udp6, tcp4, relay:@var{node} or none);
+@code{tinc dump nodes} adds them as @code{path @var{source}:@var{list} using @var{path}}
+when a list or the default is in effect.
+@code{tincd --version} and @code{tinc --version} print the line
+@code{PathOrder names: udp6 udp4 tcp6 tcp4}, for tools that write PathOrder lines.
+Nothing of it goes to other nodes.
+
+@cindex UDPRelay
+@item UDPRelay = <yes | no> (no) [experimental]
+Our own data for other nodes may be sent to this host, which passes it on, when that is better than the way without it:
+if nothing arrives by that way, if at least UDPLossLimit of the data gets lost, or if there has been no direct way by UDP
+for a minute and the one over this host is shorter by at least a quarter and 20 ms.
+tinc tries it with the real data, and goes back if it is no better, or when this host does not answer any more.
+Later it looks at the way without it again, after 10 minutes at first and then up to an hour apart.
+Not cured is a direct way that swallows the data in both directions while UDP probes still pass:
+a TCP connection stays dead there, as it does without this option.
+Such a host sees who sends how much to whom, but not what: the data is sealed for its receiver.
+Both this host and the receiver must have minor protocol version 8, and PathOrder must be in effect for this host.
+
+This is a choice of this node, for its own data only.
+With no, a host can still be on the way that the map of the network gives, as before: it is only not chosen beyond that.
+The one on that way needs no line here to be chosen for a node that is also reached directly,
+but only if nothing arrives, or if at least twice UDPLossLimit gets lost.
+
+@cindex UDPKeepalive
+@item UDPKeepalive = <seconds> (0) [experimental]
+tinc sends UDP probes to a host only while it sends that host data,
+so a pair with nothing to say sends no UDP at all,
+and a NAT router on the way may forget its mapping for it.
+The other side's next packet then gets dropped,
+and when the mapping comes back it may have another port.
+With UDPKeepalive set, tinc probes the UDP path to this host
+when that many seconds passed without a probe while the host is reachable,
+which keeps the mapping alive; 0 (the default) turns it off.
+It is checked every 5 seconds, so the interval is rounded up to that,
+and while UDP is confirmed a probe goes out at most every UDPDiscoveryKeepaliveInterval seconds.
+It is read from the host configuration file only; a value below 25 seconds
+suits most home and mobile NATs.
+
+@cindex UDPPassive
+@item UDPPassive = <yes|no> (yes) [experimental]
+When set to no, the source address of UDP packets received directly from this host
+no longer sets the UDP address tinc uses for it;
+the packets themselves are still accepted.
+In tinc.conf, it sets the default for every host;
+a value in a host configuration file wins.
+
+@cindex UDPPull
+@item UDPPull = <yes|no> (yes) [experimental]
+When set to no, tinc ignores what other nodes say about the UDP address of this host:
+the addresses in edges (including the one of its own meta connection to this host),
+the reflexive address relays add during key exchange, and UDP_INFO messages.
+It does not send packets to guessed addresses or with LocalDiscovery either.
+The UDP address then only comes from packets this host sends directly
+(unless UDPPassive is also set to no) or from UDPAddress,
+and until the first such packet arrives, no UDP is sent to this host.
+If both ends of a pair set UDPPull = no for each other and neither uses UDPAddress,
+neither sends the first UDP packet, so they only communicate via TCP.
+If both UDPPull and UDPPassive are no, a UDPAddress without a port is ignored
+(nothing could set its port), and without a UDPAddress tinc logs a warning.
+In tinc.conf, it sets the default for every host;
+a value in a host configuration file wins.
+
 @cindex Weight
 @item Weight = <weight>
 If this variable is set, it overrides the weight given to connections made with
@@ -1502,6 +1777,11 @@ This script is started when a new invitation has been created.
 
 @item @value{sysconfdir}/tinc/@var{netname}/invitation-accepted
 This script is started when an invitation has been used.
+The new node is told that it is accepted before the script runs, so it does not wait for it.
+It may therefore connect while the script is still running.
+This tincd answers it only once the script has finished,
+but another node that gets the new node's host configuration file from the script may not have it yet,
+or not all of it: then it refuses the new node until that tries again.
 
 @end table
 
@@ -2432,6 +2712,13 @@ will not delete the old keys; you have to remove them manually.
 @item dump [reachable] nodes
 Dump a list of all known nodes in the VPN.
 If the reachable keyword is used, only lists reachable nodes.
+For each node, @samp{datasuite} shows the SPTPS cipher suite of the data channel with that node,
+and @samp{metasuite} the one of the meta connection with that node,
+or @samp{-} if there is no SPTPS session (yet), for example with ourself or with a node using the legacy protocol.
+@samp{rtt} is the round trip time, in milliseconds, of the path our own data to that node takes now:
+of a UDP probe, or, if the data goes over TCP, of a PING on the meta connection.
+It is left out if it is not known, as for a node that is reached through another one;
+@code{tinc info} says why.
 
 @item dump edges
 Dump a list of all known connections in the VPN.
@@ -2441,6 +2728,8 @@ Dump a list of all known subnets in the VPN.
 
 @item dump connections
 Dump a list of all meta connections with ourself.
+For each connection, @samp{proxy} shows the type of proxy (see the Proxy option) that was used
+to set up that outgoing connection, or @samp{-} if it was made without a proxy or was made by the other side.
 
 @cindex graph
 @item dump graph | digraph
@@ -2457,6 +2746,13 @@ The filename of the invitation, as well as the name of the node that is being in
 @item info @var{node} | @var{subnet} | @var{address}
 Show information about a particular @var{node}, @var{subnet} or @var{address}.
 If an @var{address} is given, any matching subnet will be shown.
+For a node, this includes the SPTPS cipher suites of the data channel and the meta connection.
+For a node that is reached directly by UDP, the line ``Lost'' says how much of the data between it and this node
+got lost on that way, in each direction, once at least 200 packets were sent over at least 30 seconds.
+Both nodes must know how to count.
+The line ``Lost, all our data'' says the same of all data that this node sends to it, whatever way it takes,
+also by TCP or over other nodes, and which way that is now.
+A change of the way begins a new measurement.
 
 @cindex purge
 @item purge
@@ -2473,7 +2769,8 @@ An optional debug level can be given that will be applied only for log messages 
 
 @cindex retry
 @item retry
-Forces tinc to try to connect to all uplinks immediately.
+Forces tinc to try to connect to all uplinks immediately,
+and to check if the connections it made are still alive. Those that are stay as they are.
 Usually tinc attempts to do this itself,
 but increases the time it waits between the attempts each time it failed,
 and if tinc didn't succeed to connect to an uplink the first time after it started,

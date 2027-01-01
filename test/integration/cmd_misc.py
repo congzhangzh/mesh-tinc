@@ -2,6 +2,8 @@
 
 """Test miscellaneous commands."""
 
+import time
+
 from testlib import check, cmd
 from testlib.log import log
 from testlib.proc import Tinc, Script
@@ -131,6 +133,13 @@ def test_log(foo: Tinc) -> None:
 
     log.info("test correct call")
     log_client = foo.tinc("log")
+    # The log client must be connected before the reload: on a slow run (thread sanitizer)
+    # it was not yet, and read nothing. It shows up as a second control connection.
+    for _ in range(100):
+        out, _ = foo.cmd("dump", "connections")
+        if out.count("<control>") >= 2:
+            break
+        time.sleep(0.1)
     foo.cmd("set", "LogLevel", "10")
     foo.cmd("reload")
 

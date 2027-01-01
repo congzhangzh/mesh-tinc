@@ -198,7 +198,14 @@ void sssp_bfs(void) {
 			e->to->distance = n->distance + 1;
 
 			if(!e->to->status.reachable || (e->to->address.sa.sa_family == AF_UNSPEC && e->address.sa.sa_family != AF_UNKNOWN)) {
-				update_node_udp(e->to, &e->address);
+				/* An edge, ours included, is what the meta protocol says about the node: pull.
+				   If that is off, a node that becomes reachable again keeps the address
+				   it had from its own packets, and goes back into the UDP lookup tree. */
+				if(!update_node_udp_from(e->to, &e->address, KNOB_UDP_PULL, "an edge")
+				                && !e->to->status.reachable && e->to->address.sa.sa_family != AF_UNSPEC) {
+					sockaddr_t known = e->to->address;
+					update_node_udp(e->to, &known);
+				}
 			}
 
 			list_insert_tail(todo_list, e->to);
@@ -235,7 +242,7 @@ static void check_reachability(void) {
 							n->address_cache = open_address_cache(n);
 						}
 
-						add_recent_address(n->address_cache, &n->connection->address);
+						add_connection_address(n->address_cache, n->connection);
 					}
 				}
 			} else {
@@ -267,6 +274,7 @@ static void check_reachability(void) {
 			n->maxrecentlen = 0;
 			n->minmtu = 0;
 			n->mtuprobes = 0;
+			n->mtu_forget_due = false;
 
 			timeout_del(&n->udp_ping_timeout);
 
@@ -295,7 +303,9 @@ static void check_reachability(void) {
 
 			if(!n->status.reachable) {
 				update_node_udp(n, NULL);
+				path_udp_forget(n);
 				memset(&n->status, 0, sizeof(n->status));
+				n->status.udp_pinned = n->udp_pin.sa.sa_family != AF_UNSPEC;
 				n->options = 0;
 			} else if(n->connection) {
 				// Speed up UDP probing by sending our key.

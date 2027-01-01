@@ -16,6 +16,8 @@ RUN_LEGACY_CHECKS = Feature.LEGACY_PROTOCOL in Tinc().features
 RUN_EXECUTABILITY_CHECKS = os.name != "nt"
 RUN_PERMISSION_CHECKS = RUN_EXECUTABILITY_CHECKS
 
+UNUSABLE = "ERROR: The Ed25519 private key cannot be used"
+
 # Sample RSA key pair (old format). Uses e = 0xFFFF.
 RSA_N = """
 BB82C3A9B906E98ABF2D99FF9B320B229F5C1E58EC784762DA1F4D3509FFF78ECA7FFF19BA17073\
@@ -126,22 +128,60 @@ def test_private_key_var(var: str, file: str) -> None:
     context.expect_msg("key was found but no private key", present=False, code=0)
 
 
+def test_unusable_ec_key() -> None:
+    """fsck fails where tincd refuses to start, and does not advise to make a new key."""
+
+    def damaged(ctx: Context) -> None:
+        write_text(ctx.ec_priv, "not a key\n")
+
+    def named_but_missing(ctx: Context) -> None:
+        append_line(ctx.conf, f"Ed25519PrivateKeyFile = {ctx.ec_priv}.gone")
+
+    def dead_link(ctx: Context) -> None:
+        os.remove(ctx.ec_priv)
+        os.symlink(ctx.ec_priv + ".gone", ctx.ec_priv)
+
+    cases = [damaged, named_but_missing]
+    if os.name != "nt":
+        cases.append(dead_link)
+
+    for spoil in cases:
+        context = test(f"fail on an unusable Ed25519 key: {spoil.__name__}")
+        spoil(context)
+        _, err = context.node.cmd("fsck", code=1)
+        check.is_in(UNUSABLE, err)
+        check.not_in("You can generate", err)
+
+    if RUN_LEGACY_CHECKS:
+        context = test("ExperimentalProtocol = no: an unusable Ed25519 key is no error")
+        damaged(context)
+        append_line(context.conf, "ExperimentalProtocol = no")
+        context.expect_msg(UNUSABLE, code=0, present=False)
+
+        context = test("ExperimentalProtocol = yes: a missing Ed25519 key is an error")
+        os.remove(context.ec_priv)
+        append_line(context.conf, "ExperimentalProtocol = yes")
+        context.expect_msg("No Ed25519 private key found")
+
+
 def test_private_keys(keyfile: str) -> None:
     """Test private keys in file keyfile."""
     context = test(f"fail on broken {keyfile}")
     keyfile_path = context.node.sub(keyfile)
     os.truncate(keyfile_path, 0)
 
-    if RUN_LEGACY_CHECKS:
+    # tincd starts without an RSA key, but not with an unusable Ed25519 key
+    is_rsa = keyfile == "rsa_key.priv"
+    if is_rsa:
         context.expect_msg("no private key is known", code=0)
     else:
-        context.expect_msg("No Ed25519 private key found")
+        context.expect_msg(UNUSABLE)
 
     if RUN_ACCESS_CHECKS:
         context = test(f"fail on inaccessible {keyfile}")
         keyfile_path = context.node.sub(keyfile)
         os.chmod(keyfile_path, 0)
-        context.expect_msg("Error reading", code=0 if RUN_LEGACY_CHECKS else 1)
+        context.expect_msg("Error reading", code=0 if is_rsa else 1)
 
     if RUN_PERMISSION_CHECKS:
         context = test(f"warn about unsafe permissions on {keyfile}")
@@ -255,6 +295,7 @@ ctx.expect_msg("without a valid Name")
 
 test_private_keys("ed25519_key.priv")
 test_private_key_var("Ed25519PrivateKeyFile", "ed25519_key.priv")
+test_unusable_ec_key()
 
 ctx = test("test EC public key in tinc.conf")
 test_ec_public_key_file_var(ctx, "tinc.conf")

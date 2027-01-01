@@ -121,6 +121,8 @@ def run_connected_tests(foo: Tinc, bar: Tinc) -> None:
     check.lines(out, 2)
     check.is_in("<control> at ", out)
     check.is_in(f"{bar} at ", out)
+    for line in out.splitlines():
+        check.true(line.endswith(" proxy -"))
 
     log.info("dump connected subnets")
     out, _ = foo.cmd("dump", "subnets")

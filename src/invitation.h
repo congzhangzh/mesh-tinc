@@ -23,8 +23,16 @@
 int cmd_invite(int argc, char *argv[]);
 int cmd_join(int argc, char *argv[]);
 
+// Seconds to wait for a tincd that has not answered yet. If it refuses an invitation it says
+// nothing, so this is also how long a refused join takes.
+#define SERVER_REPLY_TIMEOUT 5
+
+// Seconds to wait once the inviter has sent us our configuration. By then the invitation is used
+// up: giving up too early costs a new one, so be patient. A closed connection still ends it at once.
+#define INVITER_REPLY_TIMEOUT 30
+
 // Wait until data can be read from socket, or a timeout occurs.
 // true if socket is ready, false on timeout.
-bool wait_socket_recv(int fd);
+bool wait_socket_recv(int fd, int seconds);
 
 #endif

@@ -105,6 +105,44 @@ bool disable_old_keys(const char *filename, const char *what) {
 	return true;
 }
 
+/* Nothing has this name, not even a link to a file that is gone */
+static bool no_such_file(const char *fname) {
+#ifdef HAVE_WINDOWS
+	return access(fname, F_OK) && errno == ENOENT;
+#else
+	struct stat s;
+	return lstat(fname, &s) && errno == ENOENT;
+#endif
+}
+
+bool ecdsa_private_key_missing(splay_tree_t *config_tree) {
+	/* Whoever names the file wants it to be used */
+	if(lookup_config(config_tree, "Ed25519PrivateKeyFile")) {
+		return false;
+	}
+
+	char fname[PATH_MAX];
+	snprintf(fname, sizeof(fname), "%s" SLASH "ed25519_key.priv", confbase);
+	return no_such_file(fname);
+}
+
+bool ecdsa_private_key_required(splay_tree_t *config_tree) {
+#ifdef DISABLE_LEGACY
+	(void)config_tree;
+	return true;
+#else
+	bool experimental;
+
+	if(get_config_bool(lookup_config(config_tree, "ExperimentalProtocol"), &experimental)) {
+		return experimental;
+	}
+
+	/* A key that cannot be used is a fault, also if there is an RSA key: with that alone tincd
+	   would say that it is ready, but not reach any node that knows our Ed25519 key. */
+	return !ecdsa_private_key_missing(config_tree);
+#endif
+}
+
 ecdsa_t *read_ecdsa_private_key(splay_tree_t *config_tree, char **keyfile) {
 	FILE *fp;
 	char *fname;
@@ -118,9 +156,14 @@ ecdsa_t *read_ecdsa_private_key(splay_tree_t *config_tree, char **keyfile) {
 	fp = fopen(fname, "r");
 
 	if(!fp) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "Error reading Ed25519 private key file `%s': %s", fname, strerror(errno));
+		const int error = errno;
+		const bool missing = error == ENOENT && no_such_file(fname);
+		const bool dead_link = error == ENOENT && !missing;
 
-		if(errno == ENOENT) {
+		logger(DEBUG_ALWAYS, LOG_ERR, "Error reading Ed25519 private key file `%s': %s", fname, dead_link ? "it is a link to a missing file" : strerror(error));
+
+		/* Not for a link: the key may be on a disk that is not mounted, and a new one is a new identity */
+		if(missing) {
 			logger(DEBUG_ALWAYS, LOG_INFO, "Create an Ed25519 key pair with `tinc -n %s generate-ed25519-keys'.", netname ? netname : ".");
 		}
 
@@ -145,10 +188,16 @@ ecdsa_t *read_ecdsa_private_key(splay_tree_t *config_tree, char **keyfile) {
 #endif
 
 	ecdsa_t *key = ecdsa_read_pem_private_key(fp);
+	const char *reason = NULL;
+
+	if(!key) {
+		reason = ferror(fp) ? "cannot read from it" : errno == ENOENT ? "there is no Ed25519 private key in it" : "the key in it is damaged";
+	}
+
 	fclose(fp);
 
 	if(!key) {
-		logger(DEBUG_ALWAYS, LOG_ERR, "Reading Ed25519 private key file `%s' failed", fname);
+		logger(DEBUG_ALWAYS, LOG_ERR, "Reading Ed25519 private key file `%s' failed: %s", fname, reason);
 		free(fname);
 		return NULL;
 	}

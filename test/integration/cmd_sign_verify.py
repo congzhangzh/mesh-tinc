@@ -51,7 +51,7 @@ def test_sign_errors(foo: Tinc) -> None:
     _, err = foo.cmd("sign", "foo", "bar", code=1)
     check.is_in("Too many arguments", err)
 
-    _, err = foo.cmd("sign", "/nonexistent", code=1)
+    _, err = foo.cmd("sign", foo.sub("nonexistent"), code=1)
     check.is_in("Could not open", err)
 
     os.truncate(foo.sub("ed25519_key.priv"), 0)
@@ -98,7 +98,7 @@ def test_verify_errors(foo: Tinc) -> None:
     _, err = foo.cmd("verify", "foo@", code=1)
     check.is_in("Invalid node name", err)
 
-    _, err = foo.cmd("verify", foo.name, "/nonexistent", code=1)
+    _, err = foo.cmd("verify", foo.name, foo.sub("nonexistent"), code=1)
     check.is_in("Could not open", err)
 
     _, err = foo.cmd("verify", foo.name, stdin="", code=1)

@@ -44,11 +44,22 @@ bool termreq_h(connection_t *c, const char *request) {
 	return false;
 }
 
+/* A PING that only times the connection: unlike send_ping(), nothing happens if no answer
+   comes. PONGs come back in order, so while one PING is being timed later ones are not. */
+bool send_rtt_ping(connection_t *c) {
+	if(!timerisset(&c->ping_sent)) {
+		gettimeofday(&c->ping_sent, NULL);
+	}
+
+	c->pings_sent++;
+	return send_request(c, "%d", PING);
+}
+
 bool send_ping(connection_t *c) {
 	c->status.pinged = true;
 	c->last_ping_time = now.tv_sec;
 
-	return send_request(c, "%d", PING);
+	return send_rtt_ping(c);
 }
 
 bool ping_h(connection_t *c, const char *request) {
@@ -62,6 +73,26 @@ bool send_pong(connection_t *c) {
 
 bool pong_h(connection_t *c, const char *request) {
 	(void)request;
+
+	if(timerisset(&c->ping_sent)) {
+		struct timeval tv, rtt;
+		gettimeofday(&tv, NULL);
+		timersub(&tv, &c->ping_sent, &rtt);
+		timerclear(&c->ping_sent);
+
+		/* At least 1, as 0 stands for "not timed yet"; a clock that was set back counts as that */
+		c->ping_rtt = rtt.tv_sec < 0 ? 0 : MAX(1, (int)(rtt.tv_sec * 1000000 + rtt.tv_usec));
+	}
+
+	const bool ours = net_change_pong(c);
+
+	/* The answer to send_rtt_ping() comes right after the connection was made: it does not
+	   show that the connection lasts, so it must not reset the retry timeout. */
+
+	if(!c->status.pinged || !ours) {
+		return true;
+	}
+
 	c->status.pinged = false;
 
 	/* Successful connection, reset timeout if this is an outgoing connection. */
@@ -69,7 +100,7 @@ bool pong_h(connection_t *c, const char *request) {
 	if(c->outgoing && c->outgoing->timeout) {
 		c->outgoing->timeout = 0;
 		reset_address_cache(c->node->address_cache);
-		add_recent_address(c->node->address_cache, &c->address);
+		add_connection_address(c->node->address_cache, c);
 	}
 
 	return true;
@@ -152,7 +183,8 @@ bool sptps_tcppacket_h(connection_t *c, const char *request) {
 
 /* Transmitting UDP information */
 
-bool send_udp_info(node_t *from, node_t *to) {
+/* If from_addr is not NULL, it is sent instead of our own idea of from's address. */
+static bool send_udp_info_addr(node_t *from, node_t *to, const sockaddr_t *from_addr) {
 	/* If there's a static relay in the path, there's no point in sending the message
 	   farther than the static relay. */
 	to = (to->via == myself) ? to->nexthop : to->via;
@@ -196,11 +228,18 @@ bool send_udp_info(node_t *from, node_t *to) {
 	}
 
 	char *from_address, *from_port;
+
 	/* If we're the originator, the address we use is irrelevant
 	   because the first intermediate node will ignore it.
 	   We use our local address as it somewhat makes sense
 	   and it's simpler than introducing an encoding for "null" addresses anyway. */
-	sockaddr2str((from != myself) ? &from->address : &to->nexthop->connection->edge->local_address, &from_address, &from_port);
+	if(from == myself) {
+		from_addr = &to->nexthop->connection->edge->local_address;
+	} else if(!from_addr) {
+		from_addr = &from->address;
+	}
+
+	sockaddr2str(from_addr, &from_address, &from_port);
 
 	bool x = send_request(to->nexthop->connection, "%d %s %s %s %s", UDP_INFO, from->name, to->name, from_address, from_port);
 
@@ -212,6 +251,10 @@ bool send_udp_info(node_t *from, node_t *to) {
 	}
 
 	return x;
+}
+
+bool send_udp_info(node_t *from, node_t *to) {
+	return send_udp_info_addr(from, to, NULL);
 }
 
 bool udp_info_h(connection_t *c, const char *request) {
@@ -243,13 +286,13 @@ bool udp_info_h(connection_t *c, const char *request) {
 		return true;
 	}
 
+	sockaddr_t from_addr = str2sockaddr(from_address, from_port);
+
 	/* If we have a direct edge to "from", we are in a better position
 	   to guess its address than it is itself. */
 	if(!from->connection && !from->status.udp_confirmed) {
-		sockaddr_t from_addr = str2sockaddr(from_address, from_port);
-
 		if(sockaddrcmp(&from_addr, &from->address)) {
-			update_node_udp(from, &from_addr);
+			update_node_udp_from(from, &from_addr, KNOB_UDP_PULL, "UDP_INFO");
 		}
 	}
 
@@ -260,9 +303,16 @@ bool udp_info_h(connection_t *c, const char *request) {
 		return true;
 	}
 
-	/* Send our own data (which could be what we just received) up the chain. */
+	/* We know no way to a node that is not reachable (yet): its via and nexthop can be NULL */
+	if(!to->status.reachable) {
+		logger(DEBUG_PROTOCOL, LOG_WARNING, "Got %s from %s (%s) destination %s which is not reachable", "UDP_INFO", c->name, c->hostname, to_name);
+		return true;
+	}
 
-	return send_udp_info(from, to);
+	/* Send our own data (which could be what we just received) up the chain.
+	   A pinned UDP address is only valid for us, so then pass on what we received. */
+
+	return send_udp_info_addr(from, to, from->status.udp_pinned ? &from_addr : NULL);
 }
 
 /* Transmitting MTU information */
@@ -367,6 +417,13 @@ bool mtu_info_h(connection_t *c, const char *request) {
 
 	if(!to) {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Got %s from %s (%s) destination %s which does not exist in our connection list", "MTU_INFO", c->name, c->hostname, to_name);
+		return true;
+	}
+
+	/* We know no way to a node that is not reachable (yet): its via and nexthop can be NULL */
+	if(!from->status.reachable || !to->status.reachable) {
+		logger(DEBUG_PROTOCOL, LOG_WARNING, "Got %s from %s (%s) %s %s which is not reachable", "MTU_INFO", c->name, c->hostname,
+		       from->status.reachable ? "destination" : "origin", from->status.reachable ? to_name : from_name);
 		return true;
 	}
 

@@ -127,6 +127,8 @@ bool receive_meta_sptps(void *handle, uint8_t type, const void *vdata, uint16_t 
 	}
 
 	if(type == SPTPS_HANDSHAKE) {
+		logger(DEBUG_META, LOG_INFO, "Meta connection with %s (%s) uses cipher suite %s", c->name, c->hostname, sptps_cipher_suite_name(c->sptps.cipher_suite));
+
 		if(c->allow_request == ACK) {
 			return send_ack(c);
 		} else {

@@ -23,6 +23,7 @@
 #include "net.h"
 #include "netutl.h"
 #include "logger.h"
+#include "utils.h"
 #include "xalloc.h"
 
 bool hostnames = false;
@@ -333,4 +334,19 @@ uint16_t get_bound_port(int sockfd) {
 	} else {
 		return 0;
 	}
+}
+
+/* An address that means something only on the network it is used on: at home, in the office, on this link */
+bool is_home_address(const sockaddr_t *sa) {
+	if(sa->sa.sa_family == AF_INET) {
+		const uint32_t a = ntohl(sa->in.sin_addr.s_addr);
+		return a >> 24 == 10 || a >> 20 == (172 << 4 | 1) || a >> 16 == (192 << 8 | 168) || a >> 16 == (169 << 8 | 254);
+	}
+
+	if(sa->sa.sa_family == AF_INET6) {
+		const uint8_t *a = sa->in6.sin6_addr.s6_addr;
+		return (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80);
+	}
+
+	return false;
 }

@@ -30,6 +30,7 @@
 #include "net.h"
 #include "netutl.h"
 #include "node.h"
+#include "path_order.h"
 #include "protocol.h"
 #include "utils.h"
 #include "xalloc.h"
@@ -91,6 +92,18 @@ bool add_edge_h(connection_t *c, const char *request) {
 		return false;
 	}
 
+	/* What the node itself says about its connections. Before anything else: the same request may have come by another way
+	   first, and an edge that looks as before is dropped below. */
+	if(c->node && !strcmp(from_name, c->node->name)) {
+		to = lookup_node(to_name);
+
+		if(to) {
+			sockaddr_t there = str2sockaddr(to_address, to_port);
+			moved_peer_edge(c, c->node, to, &there);
+			sockaddrfree(&there);
+		}
+	}
+
 	if(seen_request(request)) {
 		return true;
 	}
@@ -132,6 +145,7 @@ bool add_edge_h(connection_t *c, const char *request) {
 	/* Check if edge already exists */
 
 	e = lookup_edge(from, to);
+	bool to_moved = true, from_moved = true;
 
 	if(e) {
 		bool new_address = sockaddrcmp(&e->address, &address);
@@ -160,6 +174,8 @@ bool add_edge_h(connection_t *c, const char *request) {
 		       "ADD_EDGE", c->name, c->hostname);
 
 		e->options = options;
+		to_moved = new_address;
+		from_moved = new_local_address;
 
 		if(new_address) {
 			sockaddrfree(&e->address);
@@ -212,6 +228,15 @@ bool add_edge_h(connection_t *c, const char *request) {
 	/* Run MST before or after we tell the rest? */
 
 	graph();
+
+	/* An edge says where its second node is seen, and where its first one is at home */
+	if(to_moved) {
+		path_order_look(to);
+	}
+
+	if(from_moved) {
+		path_order_look(from);
+	}
 
 	return true;
 }

@@ -48,10 +48,9 @@ def run_tests(ctx: Test) -> None:
     log.info("cache directory must exist after join")
     check.dir_exists(bar.sub("cache"))
 
-    log.info("invitee address must be cached after invitation is accepted")
+    log.info("invitee address must not be cached: its port was the one of `tinc join`")
     foo[Script.INVITATION_ACCEPTED].wait()
-    check.file_exists(foo.sub(f"cache/{bar}"))
-    os.remove(foo.sub(f"cache/{bar}"))
+    assert not os.path.exists(foo.sub(f"cache/{bar}"))
 
     log.info("configure %s", bar)
     bar.cmd("set", "DeviceType", "dummy")

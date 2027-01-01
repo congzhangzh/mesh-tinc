@@ -30,6 +30,7 @@
 #include "protocol.h"
 #include "route.h"
 #include "sptps.h"
+#include "tcp_holepunch.h"
 #include "utils.h"
 #include "compression.h"
 #include "random.h"
@@ -54,6 +55,17 @@ void send_key_changed(void) {
 	if(experimental) {
 		for splay_each(node_t, n, &node_tree) {
 			if(n->status.reachable && n->status.validkey && n->status.sptps) {
+				/* Both ends renew the key, each by its own clock. If his turn was just before ours
+				   the key is new enough, and packets with the one before may still be on their way:
+				   another renewal now would make those unreadable. */
+				if(sptps_has_old_key(&n->sptps)) {
+					logger(DEBUG_PROTOCOL, LOG_DEBUG, "The key for %s (%s) was renewed a moment ago", n->name, n->hostname);
+					continue;
+				}
+
+				/* Counts as a key request: while the renewal is under way, a packet that
+				   cannot be decrypted must not restart the key exchange */
+				n->last_req_key = now.tv_sec;
 				sptps_force_kex(&n->sptps);
 			}
 		}
@@ -111,7 +123,47 @@ static bool send_initial_sptps_data(void *handle, uint8_t type, const void *data
 	return send_request(to->nexthop->connection, "%d %s %s %d %s", REQ_KEY, myself->name, to->name, REQ_KEY, buf);
 }
 
+/* He sent something that we could not use. Is it time to start a new key exchange?
+   Not if the packet had the right key and only the replay window refused it: that is an old packet
+   sent again, or one that comes after many lost ones, and the window moves on by itself. */
+bool sptps_is_stuck(const node_t *from) {
+	return !from->sptps.outside_window && from->last_req_key < now.tv_sec - 10;
+}
+
+/* The nodes that a request for n passes, as one number. Only to see if it is another way than before.
+   If n is not on the map, there is no way, and its prevedge can be an edge that is gone. */
+static uint32_t way_to(const node_t *n) {
+	if(!n->status.reachable) {
+		return 0;
+	}
+
+	uint32_t way = 2166136261U;
+
+	while(n && n != myself && n->prevedge) {
+		for(size_t i = 0; i < sizeof(n->id); i++) {
+			way = (way ^ n->id.x[i]) * 16777619U;
+		}
+
+		n = n->prevedge->from;
+	}
+
+	return way;
+}
+
+/* We asked for a key and wait for the answer, but the map leads to that node another way now. Often the old
+   way ended at a connection that was dead already, and took our request with it. Then nobody answers, so
+   ask once more, over the new way: once for each time that the way changes. But the request can be well, with
+   its answer under way: then a new one would only lose time. So wait for a sign of life first. Every step of
+   the key exchange sets last_req_key. */
+#define WAY_CHANGED_WAIT 2      /* seconds */
+
+bool req_key_way_changed(const node_t *n) {
+	return n->status.waitingforkey && n->sptps.initiator && now.tv_sec - n->last_req_key >= WAY_CHANGED_WAIT && n->asked_way != way_to(n);
+}
+
 bool send_req_key(node_t *to) {
+	to->asked_way = way_to(to);
+
 	if(to->status.sptps) {
 		if(!node_read_ecdsa_public_key(to)) {
 			logger(DEBUG_PROTOCOL, LOG_DEBUG, "No Ed25519 key known for %s (%s)", to->name, to->hostname);
@@ -125,6 +177,7 @@ bool send_req_key(node_t *to) {
 
 		sptps_stop(&to->sptps);
 		to->status.validkey = false;
+		loss_pair_reset(to);
 		to->status.waitingforkey = true;
 		to->last_req_key = now.tv_sec;
 		to->incompression = myself->incompression;
@@ -133,10 +186,12 @@ bool send_req_key(node_t *to) {
 			.handle = to,
 			.initiator = true,
 			.datagram = true,
+			.preferred_suite = sptps_preferred_suite,
+			.cipher_suites = sptps_cipher_suites,
 			.mykey = myself->connection->ecdsa,
 			.hiskey = to->ecdsa,
 			.label = label,
-			.labellen = sizeof(label),
+			.labellen = SPTPS_LABEL_LEN,
 			.send_data = send_initial_sptps_data,
 			.receive_record = receive_sptps_record,
 		};
@@ -147,10 +202,53 @@ bool send_req_key(node_t *to) {
 	return send_request(to->nexthop->connection, "%d %s %s", REQ_KEY, myself->name, to->name);
 }
 
+/* Did we ask this node for a key, and is the answer still to come? Like everywhere else, a request that
+   got no answer within 10 seconds no longer counts. */
+
+static bool req_key_pending(const node_t *n) {
+	return n->status.waitingforkey && n->sptps.initiator && n->sptps.state == SPTPS_KEX && !n->sptps.outstate
+	       && n->last_req_key + 10 >= now.tv_sec;
+}
+
+/* We asked twice in a short time: the news about a node changed, so we dropped the first exchange and began
+   another one. He answers both requests, and nothing in an answer says which one it belongs to. We took the
+   first answer for the one to our second request; now that one comes, and starts at 0 again. The exchange
+   cannot succeed any more, and there is no need to wait until sptps_is_stuck(): ask again now. That can
+   happen again if more old answers are on their way, but not without a limit. */
+
+#define STALE_ANSWERS_MAX 3
+#define STALE_ANSWERS_TIME 10
+
+static bool is_stale_answer(node_t *from, const uint8_t *data, size_t len) {
+	const sptps_t *s = &from->sptps;
+	uint32_t seqno;
+
+	if(len < sizeof(seqno) || !from->status.waitingforkey || !s->initiator || s->state != SPTPS_SIG || s->instate || s->outstate) {
+		return false;
+	}
+
+	memcpy(&seqno, data, sizeof(seqno));
+
+	if(seqno) {
+		return false;
+	}
+
+	if(now.tv_sec < from->stale_answer_since || now.tv_sec - from->stale_answer_since > STALE_ANSWERS_TIME) {
+		from->stale_answer_since = now.tv_sec;
+		from->stale_answers = 0;
+	}
+
+	return from->stale_answers < STALE_ANSWERS_MAX && ++from->stale_answers;
+}
+
 /* REQ_KEY is overloaded to allow arbitrary requests to be routed between two nodes. */
 
 static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, node_t *to, int reqno) {
 	(void)c;
+
+	if(reqno == SPTPS_PACKET && own_packet_came_back(to, from)) {
+		return true;
+	}
 
 	/* If this is a SPTPS packet, see if sending UDP info helps.
 	   Note that we only do this if we're the destination or the static relay;
@@ -186,7 +284,7 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 				/* Uh-oh. It might be that the tunnel is stuck in some corrupted state,
 				   so let's restart SPTPS in case that helps. But don't do that too often
 				   to prevent storms. */
-				if(from->last_req_key < now.tv_sec - 10) {
+				if(sptps_is_stuck(from)) {
 					logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode TCP packet from %s (%s), restarting SPTPS", from->name, from->hostname);
 					send_req_key(from);
 				}
@@ -210,6 +308,12 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 
 	switch(reqno) {
 	case REQ_PUBKEY: {
+		if(req_key_pending(from)) {
+			/* Without our public key he drops our REQ_KEY: do not count on an answer to it, or we
+			   would refuse the REQ_KEY he sends once he has the key. */
+			sptps_stop(&from->sptps);
+		}
+
 		if(!node_read_ecdsa_public_key(from)) {
 			/* Request their key *before* we send our key back. Otherwise the first SPTPS packet from them will get dropped. */
 			logger(DEBUG_PROTOCOL, LOG_DEBUG, "Preemptively requesting Ed25519 key for %s (%s)", from->name, from->hostname);
@@ -251,6 +355,14 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 			return true;
 		}
 
+		if(req_key_pending(from) && strcmp(myself->name, from->name) < 0) {
+			/* Our requests crossed. If both of us dropped our own session for the other one's, neither
+			   would get an answer. So the request of the node whose name comes first counts, and that is
+			   ours: he answers it. A tinc that does not know this rule answers it in any case. */
+			logger(DEBUG_PROTOCOL, LOG_DEBUG, "Got REQ_KEY from %s (%s), but ours goes first", from->name, from->hostname);
+			return true;
+		}
+
 		if(from->sptps.label) {
 			logger(DEBUG_ALWAYS, LOG_DEBUG, "Got REQ_KEY from %s while we already started a SPTPS session!", from->name);
 		}
@@ -272,6 +384,7 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 		snprintf(label, labellen, "tinc UDP key expansion %s %s", from->name, myself->name);
 		sptps_stop(&from->sptps);
 		from->status.validkey = false;
+		loss_pair_reset(from);
 		from->status.waitingforkey = true;
 		from->last_req_key = now.tv_sec;
 
@@ -279,10 +392,12 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 			.handle = from,
 			.initiator = false,
 			.datagram = true,
+			.preferred_suite = sptps_preferred_suite,
+			.cipher_suites = sptps_cipher_suites,
 			.mykey = myself->connection->ecdsa,
 			.hiskey = from->ecdsa,
 			.label = label,
-			.labellen = sizeof(label),
+			.labellen = SPTPS_LABEL_LEN,
 			.send_data = send_sptps_data_myself,
 			.receive_record = receive_sptps_record,
 		};
@@ -292,6 +407,10 @@ static bool req_key_ext_h(connection_t *c, const char *request, node_t *from, no
 		send_mtu_info(myself, from, MTU);
 		return true;
 	}
+
+	case REQ_TCP_PUNCH:
+	case ANS_TCP_PUNCH:
+		return tcp_punch_h(from, reqno, request);
 
 	default:
 		logger(DEBUG_ALWAYS, LOG_ERR, "Unknown extended REQ_KEY request from %s (%s): %s", from->name, from->hostname, request);
@@ -344,6 +463,13 @@ bool req_key_h(connection_t *c, const char *request) {
 		/* Is this an extended REQ_KEY message? */
 		if(experimental && reqno) {
 			return req_key_ext_h(c, request, from, to, reqno);
+		}
+
+		/* Right after a connection is made he can still take us for a node with the legacy protocol.
+		   There is no legacy key for him: he asks again, with SPTPS, once he knows better. */
+		if(from->status.sptps) {
+			logger(DEBUG_PROTOCOL, LOG_WARNING, "Got legacy %s from %s (%s), but he uses SPTPS", "REQ_KEY", from->name, from->hostname);
+			return true;
 		}
 
 		/* No, just send our key back */
@@ -496,7 +622,8 @@ bool ans_key_h(connection_t *c, const char *request) {
 			return true;
 		}
 
-		if(!*address && from->address.sa.sa_family != AF_UNSPEC && to->minmtu) {
+		/* A pinned UDP address is only valid for us, don't pass it on */
+		if(!*address && from->address.sa.sa_family != AF_UNSPEC && !from->status.udp_pinned && to->minmtu) {
 			char *address, *port;
 			logger(DEBUG_PROTOCOL, LOG_DEBUG, "Appending reflexive UDP address to ANS_KEY from %s to %s", from->name, to->name);
 			sockaddr2str(&from->address, &address, &port);
@@ -507,6 +634,21 @@ bool ans_key_h(connection_t *c, const char *request) {
 		}
 
 		return send_request(to->nexthop->connection, "%s", request);
+	}
+
+	/* The answer is for us. When links come back, late news of the old ones can make its sender unreachable for a
+	   moment, and then we have forgotten that it uses SPTPS. That is not the fault of the connection the answer came
+	   by, so do not close it. We ask again when we need the key. */
+	if(!from->status.reachable) {
+		logger(DEBUG_ALWAYS, LOG_WARNING, "Got %s from %s (%s) origin %s which is not reachable",
+		       "ANS_KEY", c->name, c->hostname, from_name);
+		return true;
+	}
+
+	/* No legacy cipher: this is an SPTPS handshake */
+	if(!from->status.sptps && cipher == -1) {
+		logger(DEBUG_PROTOCOL, LOG_WARNING, "Got SPTPS %s from %s (%s), but we do not know that he uses SPTPS", "ANS_KEY", from->name, from->hostname);
+		return true;
 	}
 
 #ifndef DISABLE_LEGACY
@@ -583,19 +725,29 @@ bool ans_key_h(connection_t *c, const char *request) {
 			   to prevent storms.
 			   Note that simply relying on handshake timeout is not enough, because
 			   that doesn't apply to key regeneration. */
-			if(from->last_req_key < now.tv_sec - 10) {
+			if(sptps_is_stuck(from)) {
 				logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode handshake TCP packet from %s (%s), restarting SPTPS", from->name, from->hostname);
+				send_req_key(from);
+			} else if(len && is_stale_answer(from, buf, len)) {
+				logger(DEBUG_PROTOCOL, LOG_INFO, "The answer we took from %s (%s) was one to an older request, asking again", from->name, from->hostname);
 				send_req_key(from);
 			}
 
 			return true;
 		}
 
+		/* The key exchange is making progress: do not restart it for a packet that came too early */
+		from->last_req_key = now.tv_sec;
+
 		if(from->status.validkey) {
 			if(*address && *port) {
-				logger(DEBUG_PROTOCOL, LOG_DEBUG, "Using reflexive UDP address from %s: %s port %s", from->name, address, port);
 				sockaddr_t sa = str2sockaddr(address, port);
-				update_node_udp(from, &sa);
+
+				if(node_knob(from, KNOB_UDP_PULL) || (from->status.udp_pinned && from->udp_pin_port)) {
+					logger(DEBUG_PROTOCOL, LOG_DEBUG, "Using reflexive UDP address from %s: %s port %s", from->name, address, port);
+				}
+
+				update_node_udp_from(from, &sa, KNOB_UDP_PULL, "a reflexive address");
 			}
 		}
 
@@ -664,9 +816,13 @@ bool ans_key_h(connection_t *c, const char *request) {
 	from->sent_seqno = 0;
 
 	if(*address && *port) {
-		logger(DEBUG_PROTOCOL, LOG_DEBUG, "Using reflexive UDP address from %s: %s port %s", from->name, address, port);
 		sockaddr_t sa = str2sockaddr(address, port);
-		update_node_udp(from, &sa);
+
+		if(node_knob(from, KNOB_UDP_PULL) || (from->status.udp_pinned && from->udp_pin_port)) {
+			logger(DEBUG_PROTOCOL, LOG_DEBUG, "Using reflexive UDP address from %s: %s port %s", from->name, address, port);
+		}
+
+		update_node_udp_from(from, &sa, KNOB_UDP_PULL, "a reflexive address");
 	}
 
 	return true;

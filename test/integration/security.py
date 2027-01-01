@@ -51,7 +51,7 @@ async def test_tarpitted(foo: Tinc) -> None:
     """Test that peer sends its ID if we send first and are in tarpit."""
     log.info("ID sent if initiator sends first, but still tarpitted")
     data = await send(foo.port, "0 bar 17.7")
-    check.has_prefix(data, f"0 {foo} 17.7".encode("utf-8"))
+    check.has_prefix(data, f"0 {foo} 17.8".encode("utf-8"))
 
 
 async def test_invalid_id_own(foo: Tinc) -> None:

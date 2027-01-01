@@ -78,6 +78,7 @@ extern int gettimeofday(struct timeval *, void *);
 #define PATH_MAX MAX_PATH
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
+#define strtok_r strtok_s
 #define isatty _isatty
 #define fileno _fileno
 #define close CloseHandle

@@ -166,7 +166,14 @@ static VOID WINAPI run_service(DWORD argc, LPTSTR *argv) {
 		status.dwCurrentState = SERVICE_RUNNING;
 		SetServiceStatus(statushandle, &status);
 
-		main2(argc, argv);
+		int result = main2(argc, argv);
+
+		/* Windows then shows the service as failed. It does not start it again, unless somebody told it to do that
+		   for services that stop with an error too: its recovery actions are for a process that just disappears. */
+		if(result) {
+			status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR;
+			status.dwServiceSpecificExitCode = result;
+		}
 
 		status.dwWaitHint = 0;
 		status.dwCurrentState = SERVICE_STOPPED;

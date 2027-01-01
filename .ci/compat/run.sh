@@ -1,28 +1,26 @@
 #!/bin/bash
 
-# Three nodes are initialized:
+# Two nodes are initialized:
 #   latest : created from the latest commit that triggered this CI job
-#   tinc11 : from the latest tag in tinc 1.1 branch
 #   tinc10 : from the latest commit in tinc 1.0 branch
 #
-# The latter two are configured by using import/export/exchange.
-# Since tinc 1.0 doesn't support that, host configs are copied to its hosts directory.
+# tinc 1.0 has no import/export, so the host configs are copied to each hosts directory.
 # Then nodes are connected and some light testing is performed to make sure they work together.
 
 set -euo pipefail
 
-nodes='latest tinc11 tinc10'
-total_nodes=3
+# mesh-tinc's SPTPS is version 1 (AES-GCM suites): it does not talk to the original tinc 1.1, by
+# design, so only the 1.0 protocol is tested against an older tinc.
+nodes='latest tinc10'
+total_nodes=2
 
 declare -A refs=(
   [tinc10]='origin/master'
-  [tinc11]="$(git describe --abbrev=0 --match='release-*')"
   [latest]='HEAD'
 )
 
 declare -A addr=(
   [tinc10]='192.168.1.1'
-  [tinc11]='192.168.1.2'
   [latest]='192.168.1.3'
 )
 
@@ -136,13 +134,9 @@ latest() {
   /opt/latest/sbin/tinc -c $etc/latest "$@"
 }
 
-tinc11() {
-  /opt/tinc11/sbin/tinc -c $etc/tinc11 "$@"
-}
-
 if [ -n "$CI" ]; then
   # Workaround for ip netns exec messing with /sys mount in containers
-  mount -t sysfs --make-private sysfs $(mktemp -d)
+  mount -t sysfs --make-private sysfs "$(mktemp -d)"
 fi
 
 header 'Creating branches'
@@ -153,30 +147,17 @@ for node in $nodes; do
 done
 
 build tinc10
-build tinc11
 build latest
 
 header 'Initializing node from the latest commit'
 
-latest <<EOF
+latest --batch <<EOF
   init latest
   set Address localhost
   set Port 30000
   set Interface latest
   set Subnet ${addr[latest]}
   set Compression 0
-  set LogLevel 5
-EOF
-
-header 'Initializing node from the latest tag'
-
-tinc11 <<EOF
-  init tinc11
-  set Address localhost
-  set Port 30001
-  set Interface tinc11
-  set Subnet ${addr[tinc11]}
-  set Compression 3
   set LogLevel 5
 EOF
 
@@ -228,8 +209,7 @@ done
 header 'Exchanging host files'
 
 # Not all configs are copied to make sure 'peer exchange' is working
-# tinc10 <--> latest <--> tinc11
-latest export | tinc11 exchange | latest import
+# tinc10 <--> latest
 cp $etc/tinc10/hosts/tinc10 $etc/latest/hosts/
 cp $etc/latest/hosts/latest $etc/tinc10/hosts/
 
@@ -259,7 +239,3 @@ for client in $nodes; do
 done
 
 test_node_status latest
-test_node_status tinc11
-
-test_sign_verify latest tinc11
-test_sign_verify tinc11 latest

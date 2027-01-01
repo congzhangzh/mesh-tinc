@@ -5,7 +5,7 @@
 from os import path, environ
 import subprocess as subp
 
-PREFIX = "release-"
+PREFIX = "v"
 SOURCE_ROOT = path.dirname(path.realpath(__file__))
 SOURCE_ROOT = environ.get("MESON_SOURCE_ROOT", SOURCE_ROOT)
 
@@ -16,9 +16,9 @@ cmd = [
     "describe",
     "--always",
     "--tags",
-    "--match=" + PREFIX + "*",
+    "--match=" + PREFIX + "20*",
 ]
 
 result = subp.run(cmd, stdout=subp.PIPE, encoding="utf-8", check=True)
-version = result.stdout.strip().replace("release-", "", 1)
+version = result.stdout.strip().replace(PREFIX, "", 1) if result.stdout.startswith(PREFIX) else result.stdout.strip()
 print(version)

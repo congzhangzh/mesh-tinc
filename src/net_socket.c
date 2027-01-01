@@ -28,10 +28,13 @@
 #include "crypto.h"
 #include "list.h"
 #include "logger.h"
+#include "lookup.h"
 #include "names.h"
 #include "net.h"
 #include "netutl.h"
 #include "protocol.h"
+#include "tcp_holepunch.h"
+#include "path_order.h"
 #include "utils.h"
 #include "xalloc.h"
 
@@ -51,8 +54,12 @@ int listen_sockets;
 io_t unix_socket;
 #endif
 
+static const struct timeval NAME_PATIENCE = {1, 0};     /* how long a round waits at its end for a name it asked */
+
 static void free_outgoing(outgoing_t *outgoing) {
 	timeout_del(&outgoing->ev);
+	free(outgoing->tried.address);
+	free(outgoing->late.address);
 	free(outgoing);
 }
 
@@ -108,6 +115,10 @@ static void configure_tcp(connection_t *c) {
 #endif
 }
 
+/* Bind an outgoing socket to the BindToAddress address of its family, if there is exactly one.
+   With listen_port (TCPHolePunch), also bind it to the port we listen on, any address
+   if there is no BindToAddress: a NAT that keeps the source port then shows every node
+   the same public port for us, and that is the port a hole punch dials. */
 static bool bind_to_interface(int sd) {
 	char *iface;
 
@@ -141,7 +152,7 @@ static bool bind_to_interface(int sd) {
 	return true;
 }
 
-static bool bind_to_address(connection_t *c) {
+static bool bind_to_address(connection_t *c, bool listen_port) {
 	int s = -1;
 
 	for(int i = 0; i < listen_sockets && listen_socket[i].bindto; i++) {
@@ -156,20 +167,41 @@ static bool bind_to_address(connection_t *c) {
 		s = i;
 	}
 
-	if(s < 0) {
+	if(s < 0 && !listen_port) {
 		return false;
 	}
 
-	sockaddr_t sa = listen_socket[s].sa;
+	sockaddr_t sa;
+
+	if(s >= 0) {
+		sa = listen_socket[s].sa;
+	} else {
+		memset(&sa, 0, sizeof(sa));
+		sa.sa.sa_family = c->address.sa.sa_family;
+	}
 
 	if(sa.sa.sa_family == AF_INET) {
 		sa.in.sin_port = 0;
 	} else if(sa.sa.sa_family == AF_INET6) {
 		sa.in6.sin6_port = 0;
+	} else {
+		return false;
 	}
 
+#ifdef HAVE_TCP_HOLEPUNCH
+
+	if(listen_port) {
+		/* Both the listening socket and this one carry SO_REUSEPORT, so they may share the port */
+		int option = 1;
+		setsockopt(c->socket, SOL_SOCKET, SO_REUSEADDR, (void *)&option, sizeof(option));
+		setsockopt(c->socket, SOL_SOCKET, SO_REUSEPORT, (void *)&option, sizeof(option));
+		sockaddr_setport(&sa, myport.tcp);
+	}
+
+#endif
+
 	if(bind(c->socket, &sa.sa, SALEN(sa.sa))) {
-		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Can't bind outgoing socket: %s", sockstrerror(sockerrno));
+		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Can't bind outgoing socket%s: %s", listen_port ? " to our listen port" : "", sockstrerror(sockerrno));
 		return false;
 	}
 
@@ -191,7 +223,6 @@ static bool try_bind(int nfd, const sockaddr_t *sa, const char *type) {
 int setup_listen_socket(const sockaddr_t *sa) {
 	int nfd;
 	int option;
-	char *iface;
 
 	nfd = socket(sa->sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
 
@@ -208,6 +239,15 @@ int setup_listen_socket(const sockaddr_t *sa) {
 
 	option = 1;
 	setsockopt(nfd, SOL_SOCKET, SO_REUSEADDR, (void *)&option, sizeof(option));
+
+#ifdef HAVE_TCP_HOLEPUNCH
+
+	/* TCPHolePunch dials out from the port we listen on (see bind_to_address) */
+	if(tcp_holepunch) {
+		setsockopt(nfd, SOL_SOCKET, SO_REUSEPORT, (void *)&option, sizeof(option));
+	}
+
+#endif
 
 #if defined(IPV6_V6ONLY)
 
@@ -227,25 +267,9 @@ int setup_listen_socket(const sockaddr_t *sa) {
 
 #endif
 
-	if(get_config_string
-	                (lookup_config(&config_tree, "BindToInterface"), &iface)) {
-#if defined(SOL_SOCKET) && defined(SO_BINDTODEVICE)
-		struct ifreq ifr;
-
-		memset(&ifr, 0, sizeof(ifr));
-		strncpy(ifr.ifr_name, iface, IFNAMSIZ);
-		ifr.ifr_name[IFNAMSIZ - 1] = 0;
-
-		if(setsockopt(nfd, SOL_SOCKET, SO_BINDTODEVICE, (void *)&ifr, sizeof(ifr))) {
-			closesocket(nfd);
-			logger(DEBUG_ALWAYS, LOG_ERR, "Can't bind to interface %s: %s", iface,
-			       sockstrerror(sockerrno));
-			return -1;
-		}
-
-#else
-		logger(DEBUG_ALWAYS, LOG_WARNING, "%s not supported on this platform", "BindToInterface");
-#endif
+	if(!bind_to_interface(nfd)) {
+		closesocket(nfd);
+		return -1;
 	}
 
 	if(!try_bind(nfd, sa, "tcp")) {
@@ -398,22 +422,100 @@ int setup_vpn_in_socket(const sockaddr_t *sa) {
 	return nfd;
 } /* int setup_vpn_in_socket */
 
+static bool in_list(const address_list_t *list, const sockaddr_t *sa) {
+	for(int i = 0; i < list->count; i++) {
+		if(!sockaddrcmp(&list->address[i], sa)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void add_to_list(address_list_t *list, const sockaddr_t *sa) {
+	if(!in_list(list, sa)) {
+		list->address = xrealloc(list->address, (list->count + 1) * sizeof(*list->address));
+		memset(&list->address[list->count], 0, sizeof(*list->address));
+		memcpy(&list->address[list->count++], sa, SALEN(sa->sa));
+	}
+}
+
 static void retry_outgoing_handler(void *data) {
-	setup_outgoing_connection(data, true);
+	outgoing_t *outgoing = data;
+	node_t *n = outgoing->node;
+
+	/* This round starts with the remembered addresses again: the name in an Address line
+	   may not resolve (no working DNS without the VPN).
+	   Not at the end of the failed round: if the peer connects to us meanwhile and that
+	   connection is lost, we would dial at once instead of waiting, and two nodes with a
+	   ConnectTo for each other keep replacing each other's connections. For the same
+	   reason not while we are connected.
+	   Not with TCPHolePunch: a plain dial then leaves from our listen port, so a dial
+	   to the peer's public address in every round holds the four-tuple the punch needs. */
+	if(!tcp_holepunch && !n->connection && n->address_cache) {
+		reset_address_cache(n->address_cache);
+	}
+
+	setup_outgoing_connection(outgoing, true);
 }
 
 void retry_outgoing(outgoing_t *outgoing) {
-	outgoing->timeout += 5;
+	/* Just after a change of network: the line can be up before what is behind it answers */
+	const bool changed = net_change_recent();
+	const bool soon = changed || outgoing->quick > 0;
+	const bool restarts = outgoing->lost && now.tv_sec - outgoing->lost < RESTART_TIME;
+
+	outgoing->timeout = restarts ? 5 : outgoing->timeout + 5;
 
 	if(outgoing->timeout > maxtimeout) {
 		outgoing->timeout = maxtimeout;
 	}
 
 	timeout_add(&outgoing->ev, retry_outgoing_handler, outgoing, &(struct timeval) {
-		outgoing->timeout, jitter()
+		/* Everybody lost the same center at the same moment: they do not all come back in one */
+		soon ? 1 : outgoing->timeout, restarts ? (long)prng(500000) : jitter()
 	});
+	outgoing->wait = WAIT_ROUND;
+	outgoing->failed = true;
+	outgoing->next_round = outgoing->ev.tv;
 
-	logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Trying to re-establish outgoing connection in %d seconds", outgoing->timeout);
+	logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Trying to re-establish outgoing connection in %d seconds", soon ? 1 : outgoing->timeout);
+
+	if(soon) {
+		outgoing->timeout -= MIN(outgoing->timeout, 5);
+	}
+
+	if(outgoing->quick > 0) {
+		outgoing->quick--;
+	}
+}
+
+/* Our dial and the peer's crossed, and we lost the connection. If both ends dial again at once,
+   the next two dials cross as well. So the names decide: the first one dials at once, the other
+   one waits 3 seconds for it. A peer that does not know this rule dials at once too: if the dials
+   cross again, the first one waits as well, 1 second.
+   If the peer is already setting up its next connection, there is nothing to dial: we wait for it.
+   outgoing->timeout stays as it is: this is not a failed round. */
+void retry_outgoing_crossed(outgoing_t *outgoing, bool peer_connecting) {
+	bool again = outgoing->crossed && now.tv_sec - outgoing->crossed < CROSSED_TIME;
+	struct timeval wait = {3, (int)prng(500000)};
+
+	if(strcmp(myself->name, outgoing->node->name) < 0) {
+		wait.tv_sec = 1;
+
+		if(!peer_connecting && !again) {
+			wait.tv_sec = wait.tv_usec = 0;
+		}
+	}
+
+	if(!peer_connecting) {
+		outgoing->crossed = now.tv_sec;
+	}
+
+	timeout_add(&outgoing->ev, retry_outgoing_handler, outgoing, &wait);
+	outgoing->wait = WAIT_CROSSED;
+
+	logger(DEBUG_CONNECTIONS, LOG_NOTICE, "The connections with %s replaced each other, dialling again in %d seconds", outgoing->node->name, (int)wait.tv_sec);
 }
 
 void finish_connecting(connection_t *c) {
@@ -511,6 +613,20 @@ static void handle_meta_write(connection_t *c) {
 	}
 }
 
+/* Send now what the event loop would send on its next turn, as far as the socket takes it:
+   for use before something that makes tincd wait. Errors are left to the event loop. */
+void flush_meta(connection_t *c) {
+	while(c->outbuf.len > c->outbuf.offset) {
+		ssize_t outlen = send(c->socket, c->outbuf.data + c->outbuf.offset, c->outbuf.len - c->outbuf.offset, 0);
+
+		if(outlen <= 0) {
+			return;
+		}
+
+		buffer_read(&c->outbuf, outlen);
+	}
+}
+
 static void handle_meta_io(void *data, int flags) {
 	connection_t *c = data;
 
@@ -561,22 +677,257 @@ static void handle_meta_io(void *data, int flags) {
 	}
 }
 
+/* The next address to dial of those that a name gave after the round had passed it, NULL if there
+   is none: of the family that is dialled now, or, at the end of the round, of any family, in the
+   order of PathOrder. Never one of a family PathOrder does not name, nor one this round tried. */
+static const sockaddr_t *next_late_address(const outgoing_t *outgoing) {
+	const node_t *n = outgoing->node;
+	int family = outgoing->late_only ? AF_UNSPEC : path_dial_family(n);
+	const sockaddr_t *best = NULL;
+
+	for(int i = 0; i < outgoing->late.count; i++) {
+		const sockaddr_t *sa = &outgoing->late.address[i];
+
+		if(!path_meta_allowed(n, sa->sa.sa_family) || (family != AF_UNSPEC && sa->sa.sa_family != family) || in_list(&outgoing->tried, sa)) {
+			continue;
+		}
+
+		if(!best || path_dial_rank(n, sa->sa.sa_family) < path_dial_rank(n, best->sa.sa_family)) {
+			best = sa;
+		}
+	}
+
+	return best;
+}
+
+static bool network_proxy(void) {
+	return proxytype != PROXY_NONE && proxytype != PROXY_EXEC;
+}
+
+/* Go on with a round that waited */
+static void go_on(outgoing_t *outgoing) {
+	if(outgoing->node->connection) {
+		setup_outgoing_connection(outgoing, true);      /* the peer connected to us meanwhile */
+	} else {
+		timeout_del(&outgoing->ev);
+		do_outgoing_connection(outgoing);
+	}
+}
+
+static void names_wait_handler(void *data) {
+	outgoing_t *outgoing = data;
+
+	/* If something stopped the main loop, a script for example, the answer may have been there for long */
+	lookup_read_answers();
+
+	if(outgoing->ev.cb && outgoing->wait == WAIT_NAMES) {
+		go_on(outgoing);
+	}
+}
+
+/* Interrupt the round until then, or until there is an answer. False if that moment is over. */
+static bool wait_for_names(outgoing_t *outgoing, const struct timeval *until) {
+	if(!timercmp(&now, until, <)) {
+		return false;
+	}
+
+	struct timeval left;
+
+	timersub(until, &now, &left);
+
+	if(timercmp(&left, &NAME_PATIENCE, >)) {
+		left = NAME_PATIENCE;           /* the clock was set back */
+	}
+
+	timeout_add(&outgoing->ev, names_wait_handler, outgoing, &left);
+	outgoing->wait = WAIT_NAMES;
+	return true;
+}
+
+/* In the order in which get_recent_address() returns them: from the last to the first */
+static void add_late_addresses(outgoing_t *outgoing, const struct addrinfo *ai) {
+	if(ai) {
+		add_late_addresses(outgoing, ai->ai_next);
+		add_to_list(&outgoing->late, (const sockaddr_t *)ai->ai_addr);
+	}
+}
+
+/* There is an answer to a question about a name (lookup.c). It goes to whoever can use it now. */
+void name_answered(const char *address, const char *service, int socktype, const struct addrinfo *ai, bool first) {
+	if(socktype == SOCK_DGRAM) {
+		udp_pin_answered();
+		return;
+	}
+
+	path_order_name_answered();
+
+	bool proxy = network_proxy() && !strcmp(address, proxyhost) && !strcmp(service, proxyport);
+
+	for list_each(outgoing_t, outgoing, &outgoing_list) {
+		bool named = node_has_address_line(outgoing->node, address, service);
+
+		if(!named && !proxy) {
+			continue;
+		}
+
+		if(named && !outgoing->node->connection) {
+			add_late_addresses(outgoing, ai);
+		}
+
+		if(!outgoing->ev.cb) {
+			continue;       /* dialling, so the end of the round finds them; or connected */
+		}
+
+		if(outgoing->wait == WAIT_NAMES) {
+			go_on(outgoing);
+			continue;
+		}
+
+		/* The round has failed. Do not wait for the next one to dial what we know only now. But with
+		   TCPHolePunch the peer may be punching: a plain dial from our listen port would be in the way.
+		   And after crossing dials the wait has its reason, nothing may cut it short. */
+		if(outgoing->wait != WAIT_ROUND || tcp_holepunch || outgoing->node->connection) {
+			continue;
+		}
+
+		if(proxy && first) {
+			/* Without its proxy the round could not dial anything */
+			timeout_set(&outgoing->ev, &(struct timeval) {
+				0, 0
+			});
+			continue;
+		}
+
+		outgoing->late_only = true;
+
+		if(next_late_address(outgoing)) {
+			timeout_del(&outgoing->ev);
+			do_outgoing_connection(outgoing);
+		}
+	}
+}
+
 bool do_outgoing_connection(outgoing_t *outgoing) {
+	/* One connection, at one address: neighbour_link.c decides about the next */
+	if(outgoing->neighbour) {
+		neighbour_link_gone(outgoing);
+		return false;
+	}
+
+	address_cache_t *cache = outgoing->node->address_cache;
 	const sockaddr_t *sa;
 	struct addrinfo *proxyai = NULL;
+	connection_t *c;
+	bool listen_port;
 	int result;
 
 begin:
-	sa = get_recent_address(outgoing->node->address_cache);
+
+	if(network_proxy() && !proxyai) {
+		proxyai = lookup_name(proxyhost, proxyport, SOCK_STREAM, !outgoing->proxy_asked);
+		outgoing->proxy_asked = true;
+		struct timeval until;
+
+		if(!proxyai && lookup_is_open(proxyhost, proxyport, SOCK_STREAM, &until)) {
+			timeradd(&until, &NAME_PATIENCE, &until);
+
+			if(wait_for_names(outgoing, &until)) {
+				return false;
+			}
+		}
+	}
+
+	sa = get_recent_address(cache);
+
+	if(!sa && !cache->done && wait_for_names(outgoing, &cache->pause_end)) {
+		lookup_free(proxyai);
+		return false;
+	}
 
 	if(!sa) {
+		sa = next_late_address(outgoing);
+	}
+
+	if(!sa && !outgoing->late_only) {
+		/* The round does not fail, nor go on to the next family, while a name it asked may still be
+		   answered in a moment. A name server that does not answer costs it a second. */
+		struct timeval until;
+
+		if(node_names_open(outgoing->node, &until)) {
+			timeradd(&until, &NAME_PATIENCE, &until);
+
+			if(wait_for_names(outgoing, &until)) {
+				lookup_free(proxyai);
+				return false;
+			}
+		}
+
+		/* PathOrder: every address of this family failed, dial the next family of the order */
+		if(path_dial_next(outgoing->node)) {
+			reset_address_cache(cache);
+			cache->dont_ask = true;
+		} else {
+			outgoing->late_only = true;
+		}
+
+		goto begin;
+	}
+
+	if(!sa) {
+		lookup_free(proxyai);
+
+		if(outgoing->failed) {
+			/* These were late addresses of a round that had failed before: the next one starts when it should */
+			struct timeval left = {0, 0};
+
+			if(timercmp(&now, &outgoing->next_round, <)) {
+				timersub(&outgoing->next_round, &now, &left);
+			}
+
+			timeout_add(&outgoing->ev, retry_outgoing_handler, outgoing, &left);
+			outgoing->wait = WAIT_ROUND;
+			return false;
+		}
+
 		logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not set up a meta connection to %s", outgoing->node->name);
+
+		/* Every address failed; a NAT in front of it may drop our SYNs.
+		   Ask it to dial us back while we dial it (TCPHolePunch). */
+		if(tcp_holepunch) {
+			send_punch_request(outgoing->node);
+		}
+
 		retry_outgoing(outgoing);
 		return false;
 	}
 
-	connection_t *c = new_connection();
+	/* PathOrder: never dial a family its list does not name (the cache and the edges can hold any) */
+	if(!path_meta_allowed(outgoing->node, sa->sa.sa_family)) {
+		char *hostname = sockaddr2hostname(sa);
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "Not dialling %s at %s: PathOrder names no entry of its address family", outgoing->node->name, hostname);
+		free(hostname);
+		goto begin;
+	}
+
+	/* PathOrder stage 2: the families in the list's order, one at a time */
+	int dial_family = path_dial_family(outgoing->node);
+
+	if(!outgoing->late_only && dial_family != AF_UNSPEC && sa->sa.sa_family != dial_family) {
+		char *hostname = sockaddr2hostname(sa);
+		logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Not dialling %s at %s yet: PathOrder dials the other address family first", outgoing->node->name, hostname);
+		free(hostname);
+		goto begin;
+	}
+
+	add_to_list(&outgoing->tried, sa);
+	net_change_dialling(outgoing);
+	listen_port = tcp_holepunch && !proxytype;
+
+dial:
+	c = new_connection();
 	c->outgoing = outgoing;
+	c->status.dialled = true;
+	c->proxytype = proxytype;
 	memcpy(&c->address, sa, SALEN(sa->sa));
 	c->hostname = sockaddr2hostname(&c->address);
 
@@ -588,8 +939,6 @@ begin:
 	} else if(proxytype == PROXY_EXEC) {
 		do_outgoing_pipe(c, proxyhost);
 	} else {
-		proxyai = str2addrinfo(proxyhost, proxyport, SOCK_STREAM);
-
 		if(!proxyai) {
 			free_connection(c);
 			goto begin;
@@ -621,7 +970,10 @@ begin:
 #endif
 
 		bind_to_interface(c->socket);
-		bind_to_address(c);
+
+		if(!bind_to_address(c, listen_port) && listen_port) {
+			bind_to_address(c, false);
+		}
 	}
 
 	/* Connect */
@@ -636,10 +988,21 @@ begin:
 		}
 
 		result = connect(c->socket, proxyai->ai_addr, proxyai->ai_addrlen);
-		freeaddrinfo(proxyai);
 	}
 
 	if(result == -1 && !sockinprogress(sockerrno)) {
+#ifdef HAVE_TCP_HOLEPUNCH
+
+		/* Our listen port already has a connection to this address, or one in TIME_WAIT
+		   after a recent close: the kernel refuses the same four-tuple. Dial from any port. */
+		if(listen_port && (sockerrno == EADDRNOTAVAIL || sockerrno == EADDRINUSE)) {
+			logger(DEBUG_CONNECTIONS, LOG_DEBUG, "Could not connect to %s (%s) from our listen port: %s, trying another port", outgoing->node->name, c->hostname, sockstrerror(sockerrno));
+			free_connection(c);
+			listen_port = false;
+			goto dial;
+		}
+
+#endif
 		logger(DEBUG_CONNECTIONS, LOG_ERR, "Could not connect to %s (%s): %s", outgoing->node->name, c->hostname, sockstrerror(sockerrno));
 		free_connection(c);
 
@@ -658,12 +1021,174 @@ begin:
 
 	io_add(&c->io, handle_meta_io, c, c->socket, IO_READ | IO_WRITE);
 
+	lookup_free(proxyai);
 	return true;
 }
 
+/* Dial n at sa from the port we listen on, for a TCP hole punch (see tcp_holepunch.c);
+   from that port on the address local, if given (an IPv6 candidate we offered, so that
+   both ends dial the same address pair). Unlike do_outgoing_connection(), there is no
+   outgoing_t and no other address to fall back to: the punch schedule decides what next. */
+static bool bind_to_local(connection_t *c, const sockaddr_t *local) {
+	sockaddr_t sa = *local;
+	sockaddr_setport(&sa, myport.tcp);
+#ifdef HAVE_TCP_HOLEPUNCH
+	int option = 1;
+	setsockopt(c->socket, SOL_SOCKET, SO_REUSEADDR, (void *)&option, sizeof(option));
+	setsockopt(c->socket, SOL_SOCKET, SO_REUSEPORT, (void *)&option, sizeof(option));
+#endif
+
+	if(bind(c->socket, &sa.sa, SALEN(sa.sa))) {
+		logger(DEBUG_CONNECTIONS, LOG_WARNING, "Can't bind outgoing socket to %s: %s", c->hostname, sockstrerror(sockerrno));
+		return false;
+	}
+
+	return true;
+}
+
+bool do_punch_connection(node_t *n, const sockaddr_t *sa, const sockaddr_t *local) {
+	/* PathOrder: no punch in a family its list does not name */
+	if(!path_meta_allowed(n, sa->sa.sa_family)) {
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "TCP hole punch: not dialling %s in an address family PathOrder does not name", n->name);
+		return false;
+	}
+
+	connection_t *c = new_connection();
+	memcpy(&c->address, sa, SALEN(sa->sa));
+	c->hostname = sockaddr2hostname(&c->address);
+	c->socket = socket(c->address.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
+
+	if(c->socket == -1) {
+		logger(DEBUG_CONNECTIONS, LOG_ERR, "Creating socket for %s failed: %s", c->hostname, sockstrerror(sockerrno));
+		free_connection(c);
+		return false;
+	}
+
+	configure_tcp(c);
+
+#ifdef FD_CLOEXEC
+	fcntl(c->socket, F_SETFD, FD_CLOEXEC);
+#endif
+
+#if defined(IPV6_V6ONLY)
+	int option = 1;
+
+	if(c->address.sa.sa_family == AF_INET6) {
+		setsockopt(c->socket, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&option, sizeof(option));
+	}
+
+#endif
+
+	/* From any other port, the peer's NAT has no reason to let our SYN in */
+	if(!bind_to_interface(c->socket) || !(local ? bind_to_local(c, local) : bind_to_address(c, true))) {
+		free_connection(c);
+		return false;
+	}
+
+	if(local) {
+		sockaddr_t from_sa = *local;
+		sockaddr_setport(&from_sa, myport.tcp);
+		char *from = sockaddr2hostname(&from_sa);
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "TCP hole punch: dialling %s (%s) from %s", n->name, c->hostname, from);
+		free(from);
+	} else {
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "TCP hole punch: dialling %s (%s) from our listen port", n->name, c->hostname);
+	}
+
+	if(connect(c->socket, &c->address.sa, SALEN(c->address.sa)) == -1 && !sockinprogress(sockerrno)) {
+		/* EADDRNOTAVAIL here usually means its SYN won the race and is already a connection */
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "TCP hole punch: could not dial %s (%s): %s", n->name, c->hostname, sockstrerror(sockerrno));
+		free_connection(c);
+		return false;
+	}
+
+	c->status.connecting = true;
+	c->status.punch = true;
+	c->status.punch_dialled = true;
+	c->name = xstrdup(n->name);
+	c->outmaclength = myself->connection->outmaclength;
+	c->last_ping_time = now.tv_sec;
+
+	connection_add(c);
+
+	io_add(&c->io, handle_meta_io, c, c->socket, IO_READ | IO_WRITE);
+
+	return true;
+}
+
+/* PathOrder stage 2: dial n at sa while a meta connection we dialled is up in a later family
+   of its list (or may be dead: net_change.c). This one shares that connection's outgoing_t, so the handshake runs as for
+   any dial of ours; once it is up, ack_h() closes the old connection. If it fails, nothing
+   else happens (terminate_connection() does not retry while the old one is up). */
+static connection_t *dial_at(outgoing_t *outgoing, const sockaddr_t *sa, bool path_dial) {
+	node_t *n = outgoing->node;
+	connection_t *c = new_connection();
+	memcpy(&c->address, sa, SALEN(sa->sa));
+	c->hostname = sockaddr2hostname(&c->address);
+	c->socket = socket(c->address.sa.sa_family, SOCK_STREAM, IPPROTO_TCP);
+
+	if(c->socket == -1) {
+		logger(DEBUG_CONNECTIONS, LOG_ERR, "Creating socket for %s failed: %s", c->hostname, sockstrerror(sockerrno));
+		free_connection(c);
+		return NULL;
+	}
+
+	configure_tcp(c);
+
+#ifdef FD_CLOEXEC
+	fcntl(c->socket, F_SETFD, FD_CLOEXEC);
+#endif
+
+#if defined(IPV6_V6ONLY)
+	int option = 1;
+
+	if(c->address.sa.sa_family == AF_INET6) {
+		setsockopt(c->socket, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&option, sizeof(option));
+	}
+
+#endif
+
+	bind_to_interface(c->socket);
+	bind_to_address(c, false);
+
+	if(connect(c->socket, &c->address.sa, SALEN(c->address.sa)) == -1 && !sockinprogress(sockerrno)) {
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "Could not dial %s (%s): %s", n->name, c->hostname, sockstrerror(sockerrno));
+		free_connection(c);
+		return NULL;
+	}
+
+	c->status.connecting = true;
+	c->status.path_dial = path_dial;
+	c->status.dialled = true;
+	c->outgoing = outgoing;
+	c->name = xstrdup(n->name);
+	c->outmaclength = myself->connection->outmaclength;
+	c->last_ping_time = now.tv_sec;
+
+	connection_add(c);
+
+	io_add(&c->io, handle_meta_io, c, c->socket, IO_READ | IO_WRITE);
+
+	return c;
+}
+
+connection_t *do_path_dial(node_t *n, const sockaddr_t *sa) {
+	return dial_at(n->connection->outgoing, sa, true);
+}
+
+connection_t *do_neighbour_dial(outgoing_t *outgoing, const sockaddr_t *sa) {
+	return dial_at(outgoing, sa, false);
+}
+
+/* Start a round of dials */
 void setup_outgoing_connection(outgoing_t *outgoing, bool verbose) {
 	(void)verbose;
 	timeout_del(&outgoing->ev);
+	outgoing->tried.count = 0;
+	outgoing->late.count = 0;
+	outgoing->late_only = false;
+	outgoing->failed = false;
+	outgoing->proxy_asked = false;
 
 	node_t *n = outgoing->node;
 
@@ -671,8 +1196,22 @@ void setup_outgoing_connection(outgoing_t *outgoing, bool verbose) {
 		n->address_cache = open_address_cache(n);
 	}
 
+	/* After a round that failed this starts with the Address lines, unless the cache was reset */
+	n->address_cache->done = false;
+	n->address_cache->dont_ask = false;
+	n->address_cache->may_pause = true;
+
 	if(n->connection) {
 		logger(DEBUG_CONNECTIONS, LOG_INFO, "Already connected to %s", n->name);
+
+		/* The connection we have may be one the peer dialled: let it carry this outgoing,
+		   so that losing it dials again (as for a connection we made). Without that, this
+		   outgoing would have no connection and no timer, and never dial again. */
+		if(!n->connection->outgoing) {
+			n->connection->outgoing = outgoing;
+		} else if(n->connection->outgoing != outgoing) {
+			retry_outgoing(outgoing);   /* a second outgoing for the node: keep it alive */
+		}
 	} else {
 		do_outgoing_connection(outgoing);
 	}
@@ -816,7 +1355,7 @@ void try_outgoing_connections(void) {
 	/* If there is no outgoing list yet, create one. Otherwise, mark all outgoings as deleted. */
 
 	for list_each(outgoing_t, outgoing, &outgoing_list) {
-		outgoing->timeout = -1;
+		outgoing->timeout = outgoing->neighbour ? 0 : -1;
 	}
 
 	/* Make sure there is one outgoing_t in the list for each ConnectTo. */
@@ -844,12 +1383,15 @@ void try_outgoing_connections(void) {
 			if(!strcmp(outgoing->node->name, name)) {
 				found = true;
 				outgoing->timeout = 0;
+				outgoing->connect_to = true;    /* an AutoConnect one a ConnectTo now names too */
+				outgoing->neighbour = false;
 				break;
 			}
 		}
 
 		if(!found) {
 			outgoing_t *outgoing = xzalloc(sizeof(*outgoing));
+			outgoing->connect_to = true;
 			node_t *n = lookup_node(name);
 
 			if(!n) {

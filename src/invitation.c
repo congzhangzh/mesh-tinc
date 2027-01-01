@@ -1200,12 +1200,12 @@ static bool invitation_receive(void *handle, uint8_t type, const void *msg, uint
 	return true;
 }
 
-bool wait_socket_recv(int fd) {
+bool wait_socket_recv(int fd, int seconds) {
 	fd_set fds;
 	FD_ZERO(&fds);
 	FD_SET(fd, &fds);
 
-	struct timeval tv = {.tv_sec = 5};
+	struct timeval tv = {.tv_sec = seconds};
 
 	if(select(fd + 1, &fds, NULL, NULL, &tv) != 1) {
 		fprintf(stderr, "Timed out waiting for the server to reply.\n");
@@ -1438,7 +1438,9 @@ next:
 		goto exit;
 	}
 
-	while(wait_socket_recv(sock) && (len = recv(sock, line, sizeof(line), 0))) {
+	// Once the invitation is accepted there is nothing left to wait for. The inviter may keep the connection
+	// open for a while: on Windows we would wait for the whole timeout.
+	while(!success && wait_socket_recv(sock, datalen ? INVITER_REPLY_TIMEOUT : SERVER_REPLY_TIMEOUT) && (len = recv(sock, line, sizeof(line), 0))) {
 		if(len < 0) {
 			if(sockwouldblock(sockerrno)) {
 				continue;

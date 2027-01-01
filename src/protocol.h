@@ -27,7 +27,7 @@
 /* Protocol version. Different major versions are incompatible. */
 
 #define PROT_MAJOR 17
-#define PROT_MINOR 7
+#define PROT_MINOR 8
 
 STATIC_ASSERT(PROT_MINOR <= 255, "PROT_MINOR must not exceed 255");
 
@@ -108,6 +108,7 @@ extern bool send_chal_reply(struct connection_t *c);
 extern bool send_ack(struct connection_t *c);
 extern bool send_termreq(struct connection_t *c);
 extern bool send_ping(struct connection_t *c);
+extern bool send_rtt_ping(struct connection_t *c);
 extern bool send_pong(struct connection_t *c);
 extern bool send_add_subnet(struct connection_t *c, const struct subnet_t *subnet);
 extern bool send_del_subnet(struct connection_t *c, const struct subnet_t *subnet);
@@ -115,6 +116,8 @@ extern bool send_add_edge(struct connection_t *c, const struct edge_t *e);
 extern bool send_del_edge(struct connection_t *c, const struct edge_t *e);
 extern void send_key_changed(void);
 extern bool send_req_key(struct node_t *to);
+extern bool req_key_way_changed(const struct node_t *n) ATTR_WARN_UNUSED;
+extern bool sptps_is_stuck(const struct node_t *from) ATTR_WARN_UNUSED;
 extern bool send_ans_key(struct node_t *to);
 extern bool send_tcppacket(struct connection_t *c, const struct vpn_packet_t *packet);
 extern bool send_sptps_tcppacket(struct connection_t *c, const void *packet, size_t len);

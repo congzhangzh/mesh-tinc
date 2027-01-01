@@ -53,6 +53,13 @@ typedef union connection_status_t {
 		bool invitation: 1;             /* 1 if this is an invitation */
 		bool invitation_used: 1;        /* 1 if the invitation has been consumed */
 		bool tarpit: 1;                 /* 1 if the connection should be added to the tarpit */
+		bool punch: 1;                  /* 1 if this is a TCP hole punch connection: the names decide who is the initiator */
+		bool punch_dialled: 1;          /* 1 if we dialled this hole punch connection ourselves, so we sent our ID first */
+		bool path_dial: 1;              /* 1 if PathOrder dialled this to move the node's meta connection to a better family; it shares the node's outgoing_t */
+		bool dialled: 1;                /* 1 if we dialled this connection, so its address is one that can be dialled */
+		bool told_all: 1;               /* 1 if the other end has told us all edges it knew when it connected: what comes now is news */
+		bool control_only: 1;           /* 1 if it came in by the loopback control socket: nothing but a control connection may */
+		bool edge_met: 1;               /* 1 if the other end has told of its edge for this connection: if that is gone, so is its end */
 	};
 	uint32_t value;
 } connection_status_t;
@@ -60,6 +67,7 @@ typedef union connection_status_t {
 #include "ecdsa.h"
 #include "edge.h"
 #include "net.h"
+#include "net_change.h"
 #include "node.h"
 
 #ifndef DISABLE_LEGACY
@@ -97,6 +105,7 @@ typedef struct connection_t {
 	int estimated_weight;           /* estimation for the weight of the edge for this connection */
 	struct timeval start;           /* time this connection was started, used for above estimation */
 	struct outgoing_t *outgoing;    /* used to keep track of outgoing connections */
+	int proxytype;                  /* proxytype_t used to set up this outgoing connection, 0 if none */
 
 	struct node_t *node;            /* node associated with the other end */
 	struct edge_t *edge;            /* edge associated with this connection */
@@ -121,7 +130,25 @@ typedef struct connection_t {
 	uint32_t sptpslen;              /* length of incoming SPTPS packet */
 	int allow_request;              /* defined if there's only one request possible */
 
+	time_t up_since;                /* when this connection was activated, 0 if it was not */
+	time_t replaced_other;          /* when this connection was activated in place of another one to the same node, 0 if it was not */
 	time_t last_ping_time;          /* last time we saw some activity from the other end or pinged them */
+	struct timeval ping_sent;       /* when the PING being timed was sent, 0 if none is */
+	int ping_rtt;                   /* round trip time of the last PING timed (in microseconds), 0 if none was */
+
+	/* net_change.c */
+	uint32_t pings_sent;
+	uint32_t pongs_got;             /* PONGs come in the order of the PINGs */
+	uint32_t check_ping;            /* the number of the PING that asks if this connection still lives, 0 if none is out */
+	time_t check_sent;              /* when we sent that */
+	time_t gone_since;              /* since when the address of our end is not on this machine, 0 if it is */
+	way_t way;                      /* the way of our packets to the other end */
+	bool ask_it;                    /* the next round asks this connection */
+	struct timeval silent_since;    /* net_change.c: nothing of what we sent was acknowledged since then */
+	bool silent;                    /* so long that we dialled beside it */
+	bool beside;                    /* we dialled it beside a connection that may be dead (path_dial is set, too) */
+	bool needless;                  /* the connection it was dialled beside is fine: the next tick closes this one */
+	bool ack_sent;                  /* the peer moves to this connection when it gets our ACK */
 
 	splay_tree_t *config_tree;      /* Pointer to configuration tree belonging to him */
 } connection_t;

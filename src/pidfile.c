@@ -27,12 +27,24 @@ bool write_pidfile(const char *controlcookie, const char *address) {
 	const mode_t mask = umask(0);
 	umask(mask | 077);
 	FILE *f = fopen(pidfilename, "w");
+	umask(mask);
 
 	if(!f) {
 		return false;
 	}
 
-	umask(mask);
-	fprintf(f, "%d %s %s\n", (int)getpid(), controlcookie, address);
-	return !fclose(f);
+	bool written = fprintf(f, "%d %s %s\n", (int)getpid(), controlcookie, address) > 0;
+
+	if(fclose(f)) {
+		written = false;
+	}
+
+	if(!written) {
+		/* Do not leave half a file */
+		int error = errno;
+		unlink(pidfilename);
+		errno = error;
+	}
+
+	return written;
 }

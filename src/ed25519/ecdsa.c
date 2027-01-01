@@ -109,8 +109,8 @@ static bool read_pem(FILE *fp, const char *type, void *vbuf, size_t size) {
 
 	if(size) {
 		if(data) {
-			errno = EINVAL;
 			logger(DEBUG_ALWAYS, LOG_ERR, "Too little base64 data in PEM file\n");
+			errno = EINVAL;
 		} else {
 			errno = ENOENT;
 		}
@@ -145,7 +145,9 @@ ecdsa_t *ecdsa_read_pem_private_key(FILE *fp) {
 		return ecdsa;
 	}
 
+	const int reason = errno;
 	ecdsa_free(ecdsa);
+	errno = reason;
 	return NULL;
 }
 

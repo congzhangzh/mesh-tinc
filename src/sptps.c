@@ -155,6 +155,10 @@ static bool cipher_init(uint8_t suite, void **ctx, const sptps_key_t *keys, bool
 }
 
 static void cipher_exit(uint8_t suite, void *ctx) {
+	if(!ctx) {
+		return;
+	}
+
 	switch(suite) {
 #ifndef HAVE_OPENSSL
 
@@ -182,6 +186,8 @@ static void cipher_exit(uint8_t suite, void *ctx) {
 }
 
 static bool cipher_encrypt(uint8_t suite, void *ctx, uint32_t seqno, const uint8_t *in, size_t inlen, uint8_t *out, size_t *outlen) {
+	uint8_t nonce[12] = {seqno, seqno >> 8, seqno >> 16, seqno >> 24};
+
 	switch(suite) {
 #ifndef HAVE_OPENSSL
 
@@ -218,8 +224,6 @@ static bool cipher_encrypt(uint8_t suite, void *ctx, uint32_t seqno, const uint8
 #endif
 
 	case SPTPS_AES256_GCM: {
-		uint8_t nonce[12] = {seqno, seqno >> 8, seqno >> 16, seqno >> 24};
-
 		if(!EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, nonce)) {
 			return false;
 		}
@@ -263,6 +267,8 @@ static bool cipher_decrypt(uint8_t suite, void *ctx, uint32_t seqno, const uint8
 
 	inlen -= 16;
 
+	uint8_t nonce[12] = {seqno, seqno >> 8, seqno >> 16, seqno >> 24};
+
 	switch(suite) {
 #ifndef HAVE_OPENSSL
 
@@ -298,8 +304,6 @@ static bool cipher_decrypt(uint8_t suite, void *ctx, uint32_t seqno, const uint8
 #endif
 
 	case SPTPS_AES256_GCM: {
-		uint8_t nonce[12] = {seqno, seqno >> 8, seqno >> 16, seqno >> 24};
-
 		if(!EVP_DecryptInit_ex(ctx, NULL, NULL, NULL, nonce)) {
 			return false;
 		}
@@ -490,6 +494,40 @@ static bool send_ack(sptps_t *s) {
 	return send_record_priv(s, SPTPS_HANDSHAKE, "", 0);
 }
 
+// Make a cipher from the new key. The caller replaces the one in use only once it has this one:
+// a session that goes on must never be without.
+static void *new_cipher(sptps_t *s, bool key_half) {
+	void *ctx = NULL;
+
+	if(!cipher_init(s->cipher_suite, &ctx, s->key, key_half)) {
+		cipher_exit(s->cipher_suite, ctx);
+		error(s, EINVAL, "Failed to initialize cipher");
+		return NULL;
+	}
+
+	return ctx;
+}
+
+// Send with the new key from now on, and say so if we were sending with another one.
+static bool switch_outcipher(sptps_t *s) {
+	void *outcipher = new_cipher(s, !s->initiator);
+
+	if(!outcipher) {
+		return false;
+	}
+
+	// Send cipher change record
+	if(s->outstate && !send_ack(s)) {
+		cipher_exit(s->cipher_suite, outcipher);
+		return false;
+	}
+
+	cipher_exit(s->cipher_suite, s->outcipher);
+	s->outcipher = outcipher;
+
+	return true;
+}
+
 // Receive an ACKnowledgement record.
 static bool receive_ack(sptps_t *s, const uint8_t *data, uint16_t len) {
 	(void)data;
@@ -498,8 +536,27 @@ static bool receive_ack(sptps_t *s, const uint8_t *data, uint16_t len) {
 		return error(s, EIO, "Invalid ACK record length");
 	}
 
-	if(!cipher_init(s->cipher_suite, &s->incipher, s->key, s->initiator)) {
-		return error(s, EINVAL, "Failed to initialize cipher");
+	if(s->next_incipher) {
+		// Datagrams sent before this ACK may still be on their way: keep their key for a while
+		cipher_exit(s->cipher_suite, s->old_incipher);
+		s->old_incipher = s->incipher;
+		s->old_incipher_since = time(NULL);
+		s->incipher = s->next_incipher;
+		s->next_incipher = NULL;
+
+		// The initiator has the new key: our turn (see receive_sig())
+		if(!s->initiator && !switch_outcipher(s)) {
+			return false;
+		}
+	} else {
+		void *incipher = new_cipher(s, s->initiator);
+
+		if(!incipher) {
+			return false;
+		}
+
+		cipher_exit(s->cipher_suite, s->incipher);
+		s->incipher = incipher;
 	}
 
 	free_sptps_key(s->key);
@@ -507,6 +564,30 @@ static bool receive_ack(sptps_t *s, const uint8_t *data, uint16_t len) {
 	s->instate = true;
 
 	return true;
+}
+
+static const char *const cipher_suite_names[] = {
+	[SPTPS_CHACHA_POLY1305] = "chacha20-poly1305",
+	[SPTPS_AES256_GCM] = "aes-256-gcm",
+};
+
+const char *sptps_cipher_suite_name(uint8_t suite) {
+	if(suite < sizeof(cipher_suite_names) / sizeof(*cipher_suite_names) && cipher_suite_names[suite]) {
+		return cipher_suite_names[suite];
+	}
+
+	return "unknown";
+}
+
+bool sptps_cipher_suite_parse(const char *name, uint8_t *suite) {
+	for(size_t i = 0; i < sizeof(cipher_suite_names) / sizeof(*cipher_suite_names); i++) {
+		if(cipher_suite_names[i] && !strcasecmp(name, cipher_suite_names[i])) {
+			*suite = (uint8_t)i;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 static uint8_t select_cipher_suite(uint16_t mask, uint8_t pref1, uint8_t pref2) {
@@ -616,16 +697,22 @@ static bool receive_sig(sptps_t *s, const uint8_t *data, uint16_t len) {
 	free_sptps_kex(s->hiskex);
 	s->hiskex = NULL;
 
-	// Send cipher change record
-	if(s->outstate && !send_ack(s)) {
-		return false;
+	// Once the peer sent its SIG, it sends its datagrams with the new key: they may overtake its ACK
+	if(s->datagram && s->outstate) {
+		s->next_incipher = new_cipher(s, s->initiator);
+
+		if(!s->next_incipher) {
+			return false;
+		}
 	}
 
-	if(!cipher_init(s->cipher_suite, &s->outcipher, s->key, !s->initiator)) {
-		return error(s, EINVAL, "Failed to initialize cipher");
+	// The peer gets the new key from our SIG. If it is the initiator, it has not got that yet: go on
+	// with the old key until its ACK, or our datagrams could arrive before it can decrypt them.
+	if(s->datagram && s->outstate && !s->initiator) {
+		return true;
 	}
 
-	return true;
+	return switch_outcipher(s);
 }
 
 // Force another Key EXchange (for testing purposes).
@@ -699,6 +786,12 @@ static bool receive_handshake(sptps_t *s, const uint8_t *data, uint16_t len) {
 	}
 }
 
+// The packet was received already, or it is too old to tell.
+static bool sptps_is_late(const sptps_t *s, uint32_t seqno) {
+	return s->replaywin && seqno < s->inseqno
+	       && ((s->inseqno >= s->replaywin * 8 && seqno < s->inseqno - s->replaywin * 8) || !(s->late[(seqno / 8) % s->replaywin] & (1 << seqno % 8)));
+}
+
 static bool sptps_check_seqno(sptps_t *s, uint32_t seqno, bool update_state) {
 	// Replay protection using a sliding window of configurable size.
 	// s->inseqno is expected sequence number
@@ -730,7 +823,7 @@ static bool sptps_check_seqno(sptps_t *s, uint32_t seqno, bool update_state) {
 				}
 			} else if(seqno < s->inseqno) {
 				// If the sequence number is farther in the past than the bitmap goes, or if the packet was already received, drop it.
-				if((s->inseqno >= s->replaywin * 8 && seqno < s->inseqno - s->replaywin * 8) || !(s->late[(seqno / 8) % s->replaywin] & (1 << seqno % 8))) {
+				if(sptps_is_late(s, seqno)) {
 					return update_state ? error(s, EIO, "Received late or replayed packet, seqno %d, last received %d\n", seqno, s->inseqno) : false;
 				}
 			} else if(update_state) {
@@ -763,6 +856,46 @@ static bool sptps_check_seqno(sptps_t *s, uint32_t seqno, bool update_state) {
 	return true;
 }
 
+// Forget the previous key of a datagram session once its time is over. Call this now and then:
+// an idle session does not notice by itself.
+void sptps_forget_old_key(sptps_t *s) {
+	if(!s->old_incipher) {
+		return;
+	}
+
+	time_t age = time(NULL) - s->old_incipher_since;
+
+	if(age < 0 || age > SPTPS_OLD_KEY_TIME) {
+		cipher_exit(s->cipher_suite, s->old_incipher);
+		s->old_incipher = NULL;
+	}
+}
+
+// Is the last key renewal so recent that datagrams with the key before it are still accepted?
+bool sptps_has_old_key(sptps_t *s) {
+	sptps_forget_old_key(s);
+	return s->old_incipher;
+}
+
+// Decrypt a datagram. A key renewal is agreed on with handshake records, which the application may
+// send another way than its data (tincd: over TCP, and the data over UDP), so the two overtake each
+// other: around the switch, data with the new key can arrive before the peer's ACK and data with the
+// old key after it. Both are accepted; *current tells whether it was the key valid by the handshake.
+static bool decrypt_datagram(sptps_t *s, uint32_t seqno, const uint8_t *data, size_t len, uint8_t *buffer, size_t *outlen, bool *current) {
+	*current = cipher_decrypt(s->cipher_suite, s->incipher, seqno, data, len, buffer, outlen);
+
+	if(*current) {
+		return true;
+	}
+
+	if(s->next_incipher && cipher_decrypt(s->cipher_suite, s->next_incipher, seqno, data, len, buffer, outlen)) {
+		return true;
+	}
+
+	sptps_forget_old_key(s);
+	return s->old_incipher && cipher_decrypt(s->cipher_suite, s->old_incipher, seqno, data, len, buffer, outlen);
+}
+
 // Check datagram for valid HMAC
 bool sptps_verify_datagram(sptps_t *s, const void *vdata, size_t len) {
 	if(!s->instate || len < 21) {
@@ -773,16 +906,21 @@ bool sptps_verify_datagram(sptps_t *s, const void *vdata, size_t len) {
 	uint32_t seqno;
 	memcpy(&seqno, data, 4);
 
-	if(!sptps_check_seqno(s, seqno, false)) {
+	// Not refused here: a packet far ahead of the last one. sptps_receive_data() drops the first few of those and then
+	// goes on from there, but it only counts what gets to it. Refused here, no packet would ever get to it again.
+	if(sptps_is_late(s, seqno)) {
 		return false;
 	}
 
 	uint8_t *buffer = alloca(len);
-	return cipher_decrypt(s->cipher_suite, s->incipher, seqno, data + 4, len - 4, buffer, NULL);
+	bool current;
+	return decrypt_datagram(s, seqno, data + 4, len - 4, buffer, NULL, &current);
 }
 
 // Receive incoming data, datagram version.
 static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t len) {
+	s->outside_window = false;
+
 	if(len < (s->instate ? 21 : 5)) {
 		return error(s, EIO, "Received short packet");
 	}
@@ -813,12 +951,28 @@ static bool sptps_receive_data_datagram(sptps_t *s, const uint8_t *data, size_t 
 
 	uint8_t *buffer = alloca(len);
 	size_t outlen;
+	bool current;
 
-	if(!cipher_decrypt(s->cipher_suite, s->incipher, seqno, data, len, buffer, &outlen)) {
+	if(!decrypt_datagram(s, seqno, data, len, buffer, &outlen, &current)) {
 		return error(s, EIO, "Failed to decrypt and verify packet");
 	}
 
-	if(!sptps_check_seqno(s, seqno, true)) {
+	if(buffer[0] == SPTPS_HANDSHAKE) {
+		// A handshake record must have the current key: it is what moves us to the next one
+		if(!current) {
+			return error(s, EIO, "Handshake record with a key that is not the current one");
+		}
+
+		// More data than the replay window holds can overtake a handshake record, so one that is too
+		// late is not refused. It cannot be a replay that matters: under one key the peer sends one
+		// KEX, one SIG and one ACK, our state allows each only once and in that order, they differ
+		// in length, and with the ACK the key changes.
+		if(sptps_check_seqno(s, seqno, false)) {
+			sptps_check_seqno(s, seqno, true);
+		}
+	} else if(!sptps_check_seqno(s, seqno, true)) {
+		// It has the right key: a replay, or datagrams before it are late or lost. The session is fine.
+		s->outside_window = true;
 		return false;
 	}
 
@@ -1011,6 +1165,8 @@ bool sptps_start(sptps_t *s, const sptps_params_t *params) {
 bool sptps_stop(sptps_t *s) {
 	// Clean up any resources.
 	cipher_exit(s->cipher_suite, s->incipher);
+	cipher_exit(s->cipher_suite, s->next_incipher);
+	cipher_exit(s->cipher_suite, s->old_incipher);
 	cipher_exit(s->cipher_suite, s->outcipher);
 	ecdh_free(s->ecdh);
 	free(s->inbuf);

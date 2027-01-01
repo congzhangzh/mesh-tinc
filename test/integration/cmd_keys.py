@@ -16,6 +16,11 @@ import typing
 TEST_DATA = b"foo bar baz"
 
 
+def live_key(file: typing.BinaryIO) -> bytes:
+    """tinc disables an older key with a # before each line: cryptography refuses those."""
+    return b"".join(line for line in file if not line.startswith(b"#"))
+
+
 def try_rsa_keys(priv_path: str, pub_path: str) -> None:
     """Check that RSA key pair works."""
 
@@ -31,8 +36,8 @@ def try_rsa_keys(priv_path: str, pub_path: str) -> None:
         log.info("cryptography module missing or broken, skipping key checks")
         return
 
-    version = cryptography.__version__.split(".", maxsplit=2)
-    if not (int(version[0]) >= 3 and int(version[1]) >= 3):
+    version = tuple(int(part) for part in cryptography.__version__.split(".")[:2])
+    if version < (3, 3):
         log.info("cryptography module is too old, skipping key check")
         return
 
@@ -41,9 +46,9 @@ def try_rsa_keys(priv_path: str, pub_path: str) -> None:
         key_pair = (
             typing.cast(
                 RSAPrivateKey,
-                serialization.load_pem_private_key(priv.read(), password=None),
+                serialization.load_pem_private_key(live_key(priv), password=None),
             ),
-            typing.cast(RSAPublicKey, serialization.load_pem_public_key(pub.read())),
+            typing.cast(RSAPublicKey, serialization.load_pem_public_key(live_key(pub))),
         )
 
     s_pad = padding.PSS(

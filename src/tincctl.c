@@ -126,7 +126,9 @@ static void version(void) {
 #ifdef HAVE_SANDBOX
 	        " sandbox"
 #endif
-	        "\n\n"
+	        "\n"
+	        PATH_ORDER_NAMES_LINE
+	        "\n"
 	        "Copyright (C) 1998-2018 Ivo Timmermans, Guus Sliepen and others.\n"
 	        "See the AUTHORS file for a complete list.\n"
 	        "\n"
@@ -504,7 +506,7 @@ bool recvline(int fd, char *line, size_t len) {
 	}
 
 	while(!(newline = memchr(buffer, '\n', blen))) {
-		if(!wait_socket_recv(fd)) {
+		if(!wait_socket_recv(fd, SERVER_REPLY_TIMEOUT)) {
 			return false;
 		}
 
@@ -1280,9 +1282,11 @@ static int cmd_dump(int argc, char *argv[]) {
 
 		switch(req) {
 		case REQ_DUMP_NODES: {
-			int n = sscanf(line, "%*d %*d %4095s %4095s %4095s port %4095s %d %d %d %d %x %"PRIx32" %4095s %4095s %d %hd %hd %hd %ld %d %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64, node, id, host, port, &cipher, &digest, &maclength, &compression, &options, &status.value, nexthop, via, &distance, &pmtu, &minmtu, &maxmtu, &last_state_change, &udp_ping_rtt, &in_packets, &in_bytes, &out_packets, &out_bytes);
+			char datasuite[4096], metasuite[4096], pathlist[4096], pathuse[4096];
+			int n = sscanf(line, "%*d %*d %4095s %4095s %4095s port %4095s %d %d %d %d %x %"PRIx32" %4095s %4095s %d %hd %hd %hd %ld %d %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %4095s %4095s %4095s %4095s", node, id, host, port, &cipher, &digest, &maclength, &compression, &options, &status.value, nexthop, via, &distance, &pmtu, &minmtu, &maxmtu, &last_state_change, &udp_ping_rtt, &in_packets, &in_bytes, &out_packets, &out_bytes, datasuite, metasuite, pathlist, pathuse);
 
-			if(n != 22) {
+			// Older versions of tincd do not send the cipher suites, nor the PathOrder fields
+			if(n != 22 && n != 24 && n != 26) {
 				fprintf(stderr, "Unable to parse node dump from tincd: %s\n", line);
 				return 1;
 			}
@@ -1313,6 +1317,15 @@ static int cmd_dump(int argc, char *argv[]) {
 
 				if(udp_ping_rtt != -1) {
 					printf(" rtt %d.%03d", udp_ping_rtt / 1000, udp_ping_rtt % 1000);
+				}
+
+				if(n >= 24) {
+					printf(" datasuite %s metasuite %s", datasuite, metasuite);
+				}
+
+				// PathOrder: only with a list in effect or ignored, so the lines stay as they were without one
+				if(n == 26 && (strncmp(pathlist, "legacy:", 7) || strchr(pathlist, '!'))) {
+					printf(" path %s using %s", pathlist, pathuse);
 				}
 
 				printf("\n");
@@ -1355,14 +1368,22 @@ static int cmd_dump(int argc, char *argv[]) {
 		break;
 
 		case REQ_DUMP_CONNECTIONS: {
-			int n = sscanf(line, "%*d %*d %4095s %4095s port %4095s %x %d %x", node, host, port, &options, &socket, &status.value);
+			char proxy[4096];
+			int n = sscanf(line, "%*d %*d %4095s %4095s port %4095s %x %d %x %4095s", node, host, port, &options, &socket, &status.value, proxy);
 
-			if(n != 6) {
+			// Older versions of tincd do not send the proxy type
+			if(n != 6 && n != 7) {
 				fprintf(stderr, "Unable to parse connection dump from tincd.\n");
 				return 1;
 			}
 
-			printf("%s at %s port %s options %x socket %d status %x\n", node, host, port, options, socket, status.value);
+			printf("%s at %s port %s options %x socket %d status %x", node, host, port, options, socket, status.value);
+
+			if(n == 7) {
+				printf(" proxy %s", proxy);
+			}
+
+			printf("\n");
 		}
 		break;
 
@@ -1686,6 +1707,7 @@ const var_t variables[] = {
 	{"BindToInterface", VAR_SERVER},
 	{"Broadcast", VAR_SERVER | VAR_SAFE},
 	{"BroadcastSubnet", VAR_SERVER | VAR_MULTIPLE | VAR_SAFE},
+	{"CipherSuites", VAR_SERVER},
 	{"ConnectTo", VAR_SERVER | VAR_MULTIPLE | VAR_SAFE},
 	{"DecrementTTL", VAR_SERVER | VAR_SAFE},
 	{"Device", VAR_SERVER},
@@ -1713,19 +1735,23 @@ const var_t variables[] = {
 	{"Name", VAR_SERVER},
 	{"PingInterval", VAR_SERVER | VAR_SAFE},
 	{"PingTimeout", VAR_SERVER | VAR_SAFE},
+	{"PreferredCipherSuite", VAR_SERVER},
 	{"PriorityInheritance", VAR_SERVER},
 	{"PrivateKey", VAR_SERVER | VAR_OBSOLETE},
 	{"PrivateKeyFile", VAR_SERVER},
 	{"ProcessPriority", VAR_SERVER},
 	{"Proxy", VAR_SERVER},
+	{"PunchAddress", VAR_SERVER | VAR_MULTIPLE},
 	{"ReplayWindow", VAR_SERVER | VAR_SAFE},
 	{"Sandbox", VAR_SERVER},
 	{"ScriptsExtension", VAR_SERVER},
 	{"ScriptsInterpreter", VAR_SERVER},
 	{"StrictSubnets", VAR_SERVER | VAR_SAFE},
+	{"TCPHolePunch", VAR_SERVER},
 	{"TunnelServer", VAR_SERVER | VAR_SAFE},
 	{"UDPDiscovery", VAR_SERVER | VAR_SAFE},
 	{"UDPDiscoveryKeepaliveInterval", VAR_SERVER | VAR_SAFE},
+	{"UDPLossLimit", VAR_SERVER | VAR_SAFE},
 	{"UDPDiscoveryInterval", VAR_SERVER | VAR_SAFE},
 	{"UDPDiscoveryTimeout", VAR_SERVER | VAR_SAFE},
 	{"MTUInfoInterval", VAR_SERVER | VAR_SAFE},
@@ -1742,11 +1768,14 @@ const var_t variables[] = {
 	{"Cipher", VAR_SERVER | VAR_HOST},
 	{"ClampMSS", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"Compression", VAR_SERVER | VAR_HOST | VAR_SAFE},
+	{"DataOverTCP", VAR_HOST},
 	{"Digest", VAR_SERVER | VAR_HOST},
+	{"DirectPath", VAR_HOST},
 	{"Ed25519PublicKey", VAR_HOST},
 	{"Ed25519PublicKeyFile", VAR_SERVER | VAR_HOST},
 	{"IndirectData", VAR_SERVER | VAR_HOST | VAR_SAFE},
 	{"MACLength", VAR_SERVER | VAR_HOST},
+	{"PathOrder", VAR_SERVER | VAR_HOST},
 	{"PMTU", VAR_SERVER | VAR_HOST},
 	{"PMTUDiscovery", VAR_SERVER | VAR_HOST},
 	{"Port", VAR_HOST},
@@ -1754,6 +1783,14 @@ const var_t variables[] = {
 	{"PublicKeyFile", VAR_SERVER | VAR_HOST | VAR_OBSOLETE},
 	{"Subnet", VAR_HOST | VAR_MULTIPLE | VAR_SAFE},
 	{"TCPOnly", VAR_SERVER | VAR_HOST | VAR_SAFE},
+	{"TCPPassive", VAR_SERVER | VAR_HOST},
+	{"TCPPull", VAR_SERVER | VAR_HOST},
+	{"UDPAddress", VAR_HOST},
+	{"UDPPassive", VAR_SERVER | VAR_HOST},
+	{"UDPKeepalive", VAR_HOST},
+	{"UDPPull", VAR_SERVER | VAR_HOST},
+	{"UDPRelay", VAR_HOST},
+	{"NeighbourLink", VAR_SERVER | VAR_HOST},
 	{"Weight", VAR_HOST | VAR_SAFE},
 	{NULL, 0}
 };

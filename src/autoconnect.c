@@ -26,12 +26,17 @@
 #include "node.h"
 #include "xalloc.h"
 
+/* With TCPPull = no, a node is dialled only at its Address lines */
+static bool can_dial(const node_t *n) {
+	return n->status.has_address || (n->status.reachable && node_knob(n, KNOB_TCP_PULL));
+}
+
 static void make_new_connection(void) {
 	/* Select a random node we haven't connected to yet. */
 	uint32_t count = 0;
 
 	for splay_each(node_t, n, &node_tree) {
-		if(n == myself || n->connection || !(n->status.has_address || n->status.reachable)) {
+		if(n == myself || n->connection || !can_dial(n)) {
 			continue;
 		}
 
@@ -45,7 +50,7 @@ static void make_new_connection(void) {
 	uint32_t r = prng(count);
 
 	for splay_each(node_t, n, &node_tree) {
-		if(n == myself || n->connection || !(n->status.has_address || n->status.reachable)) {
+		if(n == myself || n->connection || !can_dial(n)) {
 			continue;
 		}
 
@@ -116,8 +121,9 @@ static void drop_superfluous_outgoing_connection(void) {
 	/* Choose a random outgoing connection to a node that has at least one other connection. */
 	uint32_t count = 0;
 
+	/* A ConnectTo is a person's choice, not AutoConnect's: never dropped */
 	for list_each(connection_t, c, &connection_list) {
-		if(!c->edge || !c->outgoing || !c->node || c->node->edge_tree.count < 2) {
+		if(!c->edge || !c->outgoing || c->outgoing->connect_to || !c->node || c->node->edge_tree.count < 2) {
 			continue;
 		}
 
@@ -131,7 +137,7 @@ static void drop_superfluous_outgoing_connection(void) {
 	uint32_t r = prng(count);
 
 	for list_each(connection_t, c, &connection_list) {
-		if(!c->edge || !c->outgoing || !c->node || c->node->edge_tree.count < 2) {
+		if(!c->edge || !c->outgoing || c->outgoing->connect_to || !c->node || c->node->edge_tree.count < 2) {
 			continue;
 		}
 
@@ -149,6 +155,11 @@ static void drop_superfluous_outgoing_connection(void) {
 
 static void drop_superfluous_pending_connections(void) {
 	for list_each(outgoing_t, o, &outgoing_list) {
+		/* A ConnectTo waiting for its retry keeps waiting: it retries forever */
+		if(o->connect_to) {
+			continue;
+		}
+
 		/* Only look for connections that are waiting to be retried later. */
 		bool found = false;
 

@@ -208,9 +208,10 @@ void subnet_del(node_t *n, subnet_t *subnet) {
 		splay_delete(&n->subnet_tree, subnet);
 	}
 
-	splay_delete(&subnet_tree, subnet);
-
+	/* Before the next line: that one frees it */
 	subnet_cache_flush(subnet);
+
+	splay_delete(&subnet_tree, subnet);
 }
 
 /* Subnet lookup routines */

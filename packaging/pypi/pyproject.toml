@@ -1,0 +1,32 @@
+# The package on PyPI: the two built programs for Linux on x86_64 and the small command that unpacks them.
+# build-static.sh puts the programs into src/mesh_tinc/dist first; MESH_TINC_VERSION is the version (20270101.1).
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mesh-tinc"
+dynamic = ["version"]
+description = "The engine of a light, fast mesh of your own computers: a changed tinc 1.1, built for Linux on x86_64"
+readme = "README.md"
+license = "GPL-2.0-or-later"
+license-files = ["COPYING", "COPYING.README", "THIRD-PARTY.txt"]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Source = "https://github.com/congzhangzh/mesh-tinc"
+
+[project.scripts]
+mesh-tinc = "mesh_tinc:main"
+
+[tool.hatch.version]
+source = "env"
+variable = "MESH_TINC_VERSION"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mesh_tinc"]
+artifacts = ["src/mesh_tinc/dist/**"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"

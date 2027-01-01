@@ -53,13 +53,10 @@
 #include "protocol.h"
 #include "random.h"
 #include "route.h"
+#include "tcp_holepunch.h"
+#include "path_order.h"
 #include "utils.h"
 #include "xalloc.h"
-
-/* The minimum size of a probe is 14 bytes, but since we normally use CBC mode
-   encryption, we can add a few extra random bytes without increasing the
-   resulting packet size. */
-#define MIN_PROBE_SIZE 18
 
 int keylifetime = 0;
 #ifdef HAVE_LZO
@@ -77,13 +74,21 @@ static void *lz4_state = NULL;
 #endif // HAVE_LZ4
 
 static void send_udppacket(node_t *, vpn_packet_t *);
+static void probe_at(node_t *n, const sockaddr_t *sa, size_t sock, size_t len);
+
+static bool rx_late_answer;     /* the packet was an answer from where the node was before: its address stays */
 
 unsigned replaywin = 32;
 bool localdiscovery = true;
 bool udp_discovery = true;
-int udp_discovery_keepalive_interval = 10;
+int udp_discovery_keepalive_interval = 5;
 int udp_discovery_interval = 2;
 int udp_discovery_timeout = 30;
+
+/* A UDP way that worked is dead when so many probes in a row, in at least so many seconds, get no answer. Not fewer:
+   where a fifth is lost each way, ten in a row happen by chance about once in two days. */
+#define UDP_SILENT_PROBES 10
+#define UDP_SILENT_TIME 10
 
 #define MAX_SEQNO 1073741824
 
@@ -121,6 +126,27 @@ static void reduce_mtu(node_t *n, int mtu) {
 	try_fix_mtu(n);
 }
 
+/* PathOrder stage 2: the address a UDP packet being handled came from (NULL: not by UDP
+   from the node itself), and the address our next UDP packet must go to (NULL: tinc chooses) */
+static const sockaddr_t *path_rx_addr;
+
+/* The record that was received last is data */
+static bool rx_data;
+static const sockaddr_t *path_tx_addr;
+
+/* The listening sockets that go with them: the one that packet came in on, and the one to send by */
+static size_t path_rx_sock;
+static size_t path_tx_sock;
+
+/* The probe being sent is an answer: it goes where the question came from, whoever else is there */
+static bool probe_reply;
+
+/* The probe being sent is one of several in a row, for moved_peer.c: its answer must not be timed */
+static bool quick_question;
+
+/* The UDP packet being handled came from an address that we do not know as that of its sender or of a relay */
+static bool rx_unknown_relay;
+
 static void udp_probe_timeout_handler(void *data) {
 	node_t *n = data;
 
@@ -129,10 +155,18 @@ static void udp_probe_timeout_handler(void *data) {
 	}
 
 	logger(DEBUG_TRAFFIC, LOG_INFO, "Too much time has elapsed since last UDP ping response from %s (%s), stopping UDP communication", n->name, n->hostname);
+	udp_unconfirm(n);
+}
+
+/* Send nothing but probes to its UDP address until one is answered */
+void udp_unconfirm(node_t *n) {
 	n->status.udp_confirmed = false;
+	n->udp_silent = 0;
 	n->udp_ping_rtt = -1;
 	n->maxrecentlen = 0;
 	n->mtuprobes = 0;
+	n->mtu_forget_due = false;      /* it is forgotten now */
+	n->mtu_before = 0;
 	n->minmtu = 0;
 	n->maxmtu = MTU;
 }
@@ -162,15 +196,92 @@ static void send_udp_probe_reply(node_t *n, vpn_packet_t *packet, length_t len) 
 
 	bool udp_confirmed = n->status.udp_confirmed;
 	n->status.udp_confirmed = true;
+	probe_reply = true;
 	send_udppacket(n, packet);
+	probe_reply = false;
 	n->status.udp_confirmed = udp_confirmed;
 }
 
+/* n has answered from its new address. Without a size all our data would still go by TCP: ask for the one it had, which
+   it most likely has again, and for the smallest we search from. Only what is answered counts. */
+static void ask_size_there(node_t *n) {
+	const sockaddr_t known = n->address;
+
+	if(n->udp_moved_mtu > MINMTU || !n->udp_moved_mtu) {
+		probe_at(n, &known, n->sock, MINMTU);
+	}
+
+	if(n->udp_moved_mtu) {
+		probe_at(n, &known, n->sock, n->udp_moved_mtu);
+	}
+}
+
+/* One small question to exactly the address that n's own packet came from */
+static void ask_where_it_moved(void *data) {
+	node_t *n = data;
+	timeout_del(&n->udp_moved_timer);
+
+	if(n->udp_moved && n->status.reachable) {
+		const sockaddr_t there = n->address;
+		probe_at(n, &there, n->sock, MIN_PROBE_SIZE);
+	}
+}
+
 static void udp_probe_h(node_t *n, vpn_packet_t *packet, length_t len) {
-	if(!DATA(packet)[0]) {
-		logger(DEBUG_TRAFFIC, LOG_INFO, "Got UDP probe request %d from %s (%s)", packet->len, n->name, n->hostname);
-		send_udp_probe_reply(n, packet, len);
+	/* Probes are about the direct way, nobody relays them. This one must not confirm an address. */
+	if(rx_unknown_relay) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Ignoring UDP probe from %s (%s) that came through an unknown relay", n->name, n->hostname);
 		return;
+	}
+
+	if(!DATA(packet)[0]) {
+		/* DirectPath = tcp: no UDP with it, so its UDP never gets confirmed and it uses TCP too */
+		if(n->direct_path == DIRECT_PATH_TCP) {
+			logger(DEBUG_TRAFFIC, LOG_INFO, "Ignoring UDP probe request from %s (%s): DirectPath = tcp", n->name, n->hostname);
+			return;
+		}
+
+		/* PathOrder without a udp entry for it: the same */
+		if(!path_udp_any(n)) {
+			logger(DEBUG_TRAFFIC, LOG_INFO, "Ignoring UDP probe request from %s (%s): PathOrder names no udp entry", n->name, n->hostname);
+			return;
+		}
+
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Got UDP probe request %d from %s (%s)", packet->len, n->name, n->hostname);
+
+		/* PathOrder: answer by the family the request came by, so that the asker learns that
+		   family works; a pin wins (tinc answers by the pin). And from the socket it came in on:
+		   a firewall or NAT on the way expects the answer from the port that was asked. */
+		loss_probe_h(n, path_rx_addr, DATA(packet), len);
+		path_tx_addr = path_engine_on(n) && !n->status.udp_pinned ? path_rx_addr : NULL;
+		path_tx_sock = path_rx_sock;
+		send_udp_probe_reply(n, packet, len);
+		path_tx_addr = NULL;
+		return;
+	}
+
+	const bool proven = answer_is_from_where_it_moved(n, path_rx_addr, DATA(packet), packet->len);
+
+	if(!proven && !answer_is_of_this_line(n, DATA(packet), packet->len)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Got type %d UDP probe reply %d from %s (%s), not to a question we asked on this line", DATA(packet)[0], len, n->name, n->hostname);
+		return;
+	}
+
+	if(path_rx_addr && node_was_there_before(n, path_rx_addr)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Got type %d UDP probe reply %d from %s (%s) from where it was before", DATA(packet)[0], len, n->name, n->hostname);
+		rx_late_answer = true;
+		return;
+	}
+
+	loss_answer_h(n, path_rx_addr, DATA(packet), len);
+	n->udp_silent = 0;
+
+	if(proven) {
+		n->udp_moved = false;
+	}
+
+	if(path_rx_addr) {
+		neighbour_answered(n, path_rx_addr);
 	}
 
 	if(DATA(packet)[0] == 2) {
@@ -180,7 +291,10 @@ static void udp_probe_h(node_t *n, vpn_packet_t *packet, length_t len) {
 		len = ntohs(len16);
 	}
 
-	if(n->status.ping_sent) {  // a probe in flight
+	/* The time is that of the last question, and several quick ones can be under way */
+	const bool quick = n->line_marked && (DATA(packet)[LINE_MARK + 3] & QUICK_QUESTION);
+
+	if(n->status.ping_sent && !quick) {  // a probe in flight
 		gettimeofday(&now, NULL);
 		struct timeval rtt;
 		timersub(&now, &n->udp_ping_sent, &rtt);
@@ -189,6 +303,28 @@ static void udp_probe_h(node_t *n, vpn_packet_t *packet, length_t len) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Got type %d UDP probe reply %d from %s (%s) rtt=%d.%03d", DATA(packet)[0], len, n->name, n->hostname, n->udp_ping_rtt / 1000, n->udp_ping_rtt % 1000);
 	} else {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Got type %d UDP probe reply %d from %s (%s)", DATA(packet)[0], len, n->name, n->hostname);
+	}
+
+	/* PathOrder: the order keeps each family's UDP state and confirms n->address itself
+	   (path_order.c); only the MTU part below is tinc's, for the address in use. */
+	if(path_engine_on(n)) {
+		if(path_rx_addr) {
+			path_udp_heard(n, path_rx_addr, len == MIN_PROBE_SIZE);
+		}
+
+		if(proven) {
+			path_udp_proven(n);
+		}
+
+		if(!path_rx_addr || !n->status.udp_confirmed || sockaddrcmp(path_rx_addr, &n->address)) {
+			return;
+		}
+
+		goto mtu;
+	}
+
+	if(n->udp_moved) {
+		return;         /* n has answered, but not to what we asked at its new address */
 	}
 
 	/* It's a valid reply: now we know bidirectional communication
@@ -214,6 +350,22 @@ static void udp_probe_h(node_t *n, vpn_packet_t *packet, length_t len) {
 		timeout_add(&n->udp_ping_timeout, &udp_probe_timeout_handler, n, &(struct timeval) {
 			udp_discovery_timeout, 0
 		});
+	}
+
+	moved_peer_answered(n, path_rx_addr, len);
+
+mtu:
+
+	if(proven && n->status.udp_confirmed) {
+		ask_size_there(n);
+	}
+
+	if(!answer_tells_mtu(n, DATA(packet), len)) {
+		return;
+	}
+
+	if(keep_node_mtu(n, DATA(packet), len)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Packets of %d bytes get to %s (%s) on the new line, too", len, n->name, n->hostname);
 	}
 
 	if(len > n->maxmtu) {
@@ -443,8 +595,8 @@ static bool receive_udppacket(node_t *n, vpn_packet_t *inpkt) {
 			   so let's restart SPTPS in case that helps. But don't do that too often
 			   to prevent storms, and because that would make life a little too easy
 			   for external attackers trying to DoS us. */
-			if(n->last_req_key < now.tv_sec - 10) {
-				logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode raw TCP packet from %s (%s), restarting SPTPS", n->name, n->hostname);
+			if(sptps_is_stuck(n)) {
+				logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode UDP packet from %s (%s), restarting SPTPS", n->name, n->hostname);
 				send_req_key(n);
 			}
 
@@ -613,7 +765,59 @@ void receive_tcppacket(connection_t *c, const char *buffer, size_t len) {
 	receive_packet(c->node, &outpkt);
 }
 
+/* Do we have a connection with n, and n has not lost it? If the network of n changes, it can lose its end of the
+   connection without a word to us. When it is back by another way, it says there that its edge to us is gone. Our end
+   looks well until we have asked for a sign of life, and what we send into it meanwhile is lost.
+   A new connection counts at once: n tells of its edge only when it has our ACK, one round trip after we are ready.
+   Not asked is whether n is its own nexthop: with TCPOnly for some links only it need not be, and all is well. */
+static bool is_neighbour(const node_t *n) {
+	const connection_t *c = n->connection;
+	return c && c->edge && (c->edge->reverse || !c->status.edge_met);
+}
+
+/* Is n a neighbour with which TCPOnly holds? Then try_tx_sptps() never asks it for a key: our own packets go to it as
+   plain PACKETs inside the meta connection. So nothing may wait for such a key either, see receive_tcppacket_sptps(). */
+static bool tcponly_neighbour(const node_t *n) {
+	return is_neighbour(n) && ((myself->options | n->options) & OPTION_TCPONLY);
+}
+
+#define RELAY_DROP_PATIENCE 10          /* seconds: drops are normal while a key is on its way */
+#define RELAY_DROP_LOG_INTERVAL 60
+
+/* We drop a packet that we should relay to this node, because we have no key for it (yet). Say so once that goes on. */
+static void log_relay_drop(node_t *to) {
+	/* Did the drops begin only now? */
+	if(!to->relay_drops || to->relay_drop_since < to->last_state_change || now.tv_sec - to->relay_drop_last > RELAY_DROP_LOG_INTERVAL) {
+		to->relay_drops = 0;
+		to->relay_drop_since = now.tv_sec;
+	}
+
+	to->relay_drops++;
+	to->relay_drop_last = now.tv_sec;
+
+	if(now.tv_sec - to->relay_drop_since >= RELAY_DROP_PATIENCE && now.tv_sec - to->relay_drop_log >= RELAY_DROP_LOG_INTERVAL) {
+		to->relay_drop_log = now.tv_sec;
+		logger(DEBUG_ALWAYS, LOG_WARNING, "Cannot relay TCP packets to %s (%s): no key for it after %ld seconds, %u packets dropped so far",
+		       to->name, to->hostname, (long)(now.tv_sec - to->relay_drop_since), to->relay_drops);
+	}
+}
+
+/* We sent this packet on its way to somebody else, and it is here again, because a node on that way thinks that we
+   are nearer. To send it again would never end. */
+bool own_packet_came_back(node_t *to, const node_t *from) {
+	if(from != myself || to == myself) {
+		return false;
+	}
+
+	to->came_back++;
+	logger(DEBUG_TRAFFIC, LOG_WARNING, "Our own packet for %s (%s) came back, dropping it (%"PRIu32" so far)", to->name, to->hostname, to->came_back);
+	return true;
+}
+
 bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
+	const char *packet = data;
+	const size_t packetlen = len;
+
 	if(len < sizeof(node_id_t) + sizeof(node_id_t)) {
 		logger(DEBUG_PROTOCOL, LOG_ERR, "Got too short TCP SPTPS packet from %s (%s)", c->name, c->hostname);
 		return false;
@@ -644,6 +848,17 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 		return true;
 	}
 
+	if(own_packet_came_back(to, from)) {
+		return true;
+	}
+
+	if(to == myself && !from->status.reachable) {
+		/* It was on its way when its sender fell off the map. There are no keys for it any more,
+		   and no way to ask for new ones: the nexthop that we remember is an old one. */
+		logger(DEBUG_TRAFFIC, LOG_WARNING, "Got TCP packet from %s (%s) which is not reachable", from->name, from->hostname);
+		return true;
+	}
+
 	/* Help the sender reach us over UDP.
 	   Note that we only do this if we're the destination or the static relay;
 	   otherwise every hop would initiate its own UDP info message, resulting in elevated chatter. */
@@ -654,8 +869,17 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 	/* If we're not the final recipient, relay the packet. */
 
 	if(to != myself) {
-		if(to->status.validkey) {
+		if(tcponly_neighbour(to) && OPTION_VERSION(to->connection->options) >= 7) {
+			/* We ask it for no key, and need none: the packet is sealed for it. It goes on as it came, over our own
+			   connection with the recipient. Not to its nexthop: that can be another node (if TCPOnly holds for some links
+			   only), and then two nodes could send the packet to each other for ever. */
+			logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via %s (%s) (TCP)", from->name, from->hostname, to->name, to->hostname, to->name, to->hostname);
+			send_sptps_tcppacket(to->connection, packet, packetlen);
+		} else if(to->status.validkey) {
+			to->relay_drops = 0;
 			send_sptps_data(to, from, 0, data, len);
+		} else {
+			log_relay_drop(to);
 		}
 
 		try_tx(to, true);
@@ -668,7 +892,7 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 		/* Uh-oh. It might be that the tunnel is stuck in some corrupted state,
 		   so let's restart SPTPS in case that helps. But don't do that too often
 		   to prevent storms. */
-		if(from->last_req_key < now.tv_sec - 10) {
+		if(sptps_is_stuck(from)) {
 			logger(DEBUG_PROTOCOL, LOG_ERR, "Failed to decode raw TCP packet from %s (%s), restarting SPTPS", from->name, from->hostname);
 			send_req_key(from);
 		}
@@ -681,7 +905,7 @@ bool receive_tcppacket_sptps(connection_t *c, const char *data, size_t len) {
 }
 
 static void send_sptps_packet(node_t *n, vpn_packet_t *origpkt) {
-	if(!n->status.validkey && !n->connection) {
+	if(!n->status.validkey && !is_neighbour(n)) {
 		return;
 	}
 
@@ -722,7 +946,7 @@ static void send_sptps_packet(node_t *n, vpn_packet_t *origpkt) {
 	   don't bother with SPTPS and just use a "plaintext" PACKET message.
 	   We don't really care about end-to-end security since we're not
 	   sending the message through any intermediate nodes. */
-	if(n->connection && origpkt->len > n->minmtu) {
+	if(is_neighbour(n) && origpkt->len > n->minmtu && path_tcp_data_allowed(n)) {
 		send_tcppacket(n->connection, origpkt);
 	} else {
 		sptps_send_record(&n->sptps, type, DATA(origpkt) + offset, origpkt->len - offset);
@@ -741,13 +965,25 @@ static void adapt_socket(const sockaddr_t *sa, size_t *sock) {
 	}
 }
 
-static void choose_udp_address(const node_t *n, const sockaddr_t **sa, size_t *sock) {
+static void choose_any_udp_address(const node_t *n, const sockaddr_t **sa, size_t *sock) {
 	/* Latest guess */
 	*sa = &n->address;
 	*sock = n->sock;
 
-	/* If the UDP address is confirmed, use it. */
-	if(n->status.udp_confirmed) {
+	/* With UDPPull = no, only the address learned from the node's own packets (or its pin) is used:
+	   no guesses. Until there is one, nothing is sent to it by UDP. */
+	bool pull = node_knob(n, KNOB_UDP_PULL);
+
+	if(!pull && n->address.sa.sa_family != AF_INET && n->address.sa.sa_family != AF_INET6) {
+		*sa = NULL;
+		return;
+	}
+
+	/* n->sock is where its last packet came in: that can be the other family */
+	adapt_socket(*sa, sock);
+
+	/* If the UDP address is confirmed or pinned, use it. */
+	if(n->status.udp_confirmed || n->status.udp_pinned || !pull) {
 		return;
 	}
 
@@ -757,7 +993,8 @@ static void choose_udp_address(const node_t *n, const sockaddr_t **sa, size_t *s
 
 	static int x = 0;
 
-	if(++x >= 3) {
+	/* While nothing was answered from where its own packet came from, that address has questions of its own */
+	if(!n->udp_moved && ++x >= 3) {
 		x = 0;
 		return;
 	}
@@ -784,6 +1021,46 @@ static void choose_udp_address(const node_t *n, const sockaddr_t **sa, size_t *s
 	adapt_socket(*sa, sock);
 }
 
+/* PathOrder: an address of n in a family with a udp entry: its latest, else one its edges know */
+static const sockaddr_t *path_udp_address(const node_t *n) {
+	if(path_udp_allowed(n, n->address.sa.sa_family)) {
+		return &n->address;
+	}
+
+	if(n->status.udp_pinned || !node_knob(n, KNOB_UDP_PULL)) {
+		return NULL;
+	}
+
+	for splay_each(edge_t, e, &n->edge_tree) {
+		if(e->reverse && path_udp_allowed(n, e->reverse->address.sa.sa_family)) {
+			return &e->reverse->address;
+		}
+	}
+
+	return NULL;
+}
+
+static void choose_udp_address(const node_t *n, const sockaddr_t **sa, size_t *sock) {
+	/* PathOrder stage 2: a probe on one family, or the answer to one */
+	if(path_tx_addr) {
+		*sa = path_tx_addr;
+		*sock = path_tx_sock;
+		adapt_socket(*sa, sock);
+		return;
+	}
+
+	choose_any_udp_address(n, sa, sock);
+
+	/* PathOrder: never UDP to an address of a family without a udp entry */
+	if(*sa && !path_udp_allowed(n, (*sa)->sa.sa_family)) {
+		*sa = path_udp_address(n);
+
+		if(*sa) {
+			adapt_socket(*sa, sock);
+		}
+	}
+}
+
 static void choose_local_address(const node_t *n, const sockaddr_t **sa, size_t *sock) {
 	*sa = NULL;
 
@@ -800,7 +1077,7 @@ static void choose_local_address(const node_t *n, const sockaddr_t **sa, size_t 
 		}
 	}
 
-	if(candidate && candidate->local_address.sa.sa_family) {
+	if(candidate && candidate->local_address.sa.sa_family && path_udp_allowed(n, candidate->local_address.sa.sa_family)) {
 		*sa = &candidate->local_address;
 		*sock = prng(listen_sockets);
 		adapt_socket(*sa, sock);
@@ -917,6 +1194,11 @@ static void send_udppacket(node_t *n, vpn_packet_t *origpkt) {
 		choose_udp_address(n, &sa, &sock);
 	}
 
+	if(!sa) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "No UDP address known for %s, not sending the packet by UDP", n->name);
+		goto end;
+	}
+
 	if(priorityinheritance && origpriority != listen_socket[sock].priority) {
 		listen_socket[sock].priority = origpriority;
 
@@ -962,16 +1244,90 @@ end:
 #endif
 }
 
+/* Another node is at sa now, where a probe to n would go: it stays here. Every probe comes by this place, whatever
+   named its address: an edge, a pin, LocalDiscovery or PathOrder. Said once for an address. */
+static bool probe_is_for_another(node_t *n, const sockaddr_t *sa) {
+	const node_t *other = udp_address_taken(n, sa);
+
+	if(!other) {
+		if(!sockaddrcmp(sa, &n->udp_taken)) {
+			memset(&n->udp_taken, 0, sizeof(n->udp_taken));
+		}
+
+		return false;
+	}
+
+	if(sockaddrcmp(sa, &n->udp_taken)) {
+		char *hostname = sockaddr2hostname(sa);
+		logger(DEBUG_ALWAYS, LOG_INFO, "Not probing %s at %s while %s answers there", n->name, hostname, other->name);
+		free(hostname);
+		n->udp_taken = *sa;
+	}
+
+	return true;
+}
+
 bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_t len) {
 	size_t origlen = len - SPTPS_DATAGRAM_OVERHEAD;
 	node_t *relay = (to->via != myself && (type == PKT_PROBE || origlen <= to->via->minmtu)) ? to->via : to->nexthop;
+
+	/* Our own data, and what we tell about its data, may take another node in between than the map says */
+	if(from == myself && type != PKT_PROBE && type != SPTPS_HANDSHAKE) {
+		node_t *over = relay_for(to, origlen);
+
+		if(over) {
+			relay = over;
+		}
+	}
+
 	bool direct = from == myself && to == relay;
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = (myself->options | relay->options) & OPTION_TCPONLY;
 
+	/* DataOverTCP: our own data packets to a node we have a direct meta connection with go over that connection.
+	   Only ours (from == myself) and only data: relayed packets and probes keep their path, so other pairs and the
+	   UDP session with the node are untouched. */
+	bool wish_tcp = from == myself && to->data_over_tcp && to->connection && to->nexthop == to && type != PKT_PROBE;
+
+	/* DirectPath = tcp, or tcp,udp on a direct connection: our own data to it over TCP.
+	   Local: packets we relay for others and the probes keep their own path. */
+	if(from == myself && type != PKT_PROBE && direct_path_data_over_tcp(to)) {
+		wish_tcp = true;
+	}
+
+	/* PathOrder: the list decides between UDP and TCP where it names them (see path_order_route) */
+	bool udp_forced = false;
+
+	switch(type == SPTPS_HANDSHAKE ? PATH_SEND_AS_IS : path_order_route(to, from, relay, type == PKT_PROBE, origlen, direct || relay_supported, tcponly, wish_tcp)) {
+	case PATH_SEND_DROP:
+		return true;
+
+	case PATH_SEND_TCP:
+		tcponly = true;
+		break;
+
+	case PATH_SEND_UDP:
+		udp_forced = true;
+		break;
+
+	case PATH_SEND_AS_IS:
+	default:
+		tcponly = tcponly || wish_tcp;
+		break;
+	}
+
+	/* Our own data for this node: how much of it arrives is counted for the pair, whatever way it takes */
+	const bool counted = from == myself && type != PKT_PROBE && type != PKT_COUNT && type != SPTPS_HANDSHAKE;
+	const uint32_t number = to->sptps.outseqno - 1;
+
 	/* Send it via TCP if it is a handshake packet, TCPOnly is in use, this is a relay packet that the other node cannot understand, or this packet is larger than the MTU. */
 
-	if(type == SPTPS_HANDSHAKE || tcponly || (!direct && !relay_supported) || (type != PKT_PROBE && origlen > relay->minmtu)) {
+	if(type == SPTPS_HANDSHAKE || tcponly || (!direct && !relay_supported) || (type != PKT_PROBE && origlen > relay->minmtu && !udp_forced)) {
+		if(counted) {
+			gettimeofday(&now, NULL);
+			loss_pair_sent(to, to->nexthop, AF_UNSPEC, number);
+		}
+
 		if(type != SPTPS_HANDSHAKE && (to->nexthop->connection->options >> 24) >= 7) {
 			const size_t buflen = len + sizeof(to->id) + sizeof(from->id);
 			uint8_t *buf = alloca(buflen);
@@ -1031,7 +1387,7 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	const sockaddr_t *sa = NULL;
 	size_t sock;
 
-	if(relay->status.send_locally) {
+	if(relay->status.send_locally && !path_tx_addr) {
 		choose_local_address(relay, &sa, &sock);
 	}
 
@@ -1039,14 +1395,42 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 		choose_udp_address(relay, &sa, &sock);
 	}
 
+	if(!sa) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "No UDP address known for %s, not sending the packet from %s to %s by UDP", relay->name, from->name, to->name);
+		return true;
+	}
+
+	if(type == PKT_PROBE && direct && !probe_reply && probe_is_for_another(to, sa)) {
+		return true;
+	}
+
 	logger(DEBUG_TRAFFIC, LOG_INFO, "Sending packet from %s (%s) to %s (%s) via %s (%s) (UDP)", from->name, from->hostname, to->name, to->hostname, relay->name, relay->hostname);
 
-	if(sendto(listen_socket[sock].udp.fd, buf, buf_ptr - buf, 0, &sa->sa, SALEN(sa->sa)) < 0 && !sockwouldblock(sockerrno)) {
-		if(sockmsgsize(sockerrno)) {
+	if(sendto(listen_socket[sock].udp.fd, buf, buf_ptr - buf, 0, &sa->sa, SALEN(sa->sa)) < 0) {
+		if(sockwouldblock(sockerrno)) {
+			/* It never left: that is no loss on the way */
+			logger(DEBUG_TRAFFIC, LOG_DEBUG, "Packet to %s (%s) dropped here: the system did not take it", relay->name, relay->hostname);
+		} else if(sockmsgsize(sockerrno)) {
 			reduce_mtu(relay, (int)origlen - 1);
 		} else {
 			logger(DEBUG_TRAFFIC, LOG_WARNING, "Error sending UDP SPTPS packet to %s (%s): %s", relay->name, relay->hostname, sockstrerror(sockerrno));
 			return false;
+		}
+
+		return true;
+	}
+
+	if(counted) {
+		gettimeofday(&now, NULL);
+		loss_pair_sent(to, relay, sa->sa.sa_family, number);
+	}
+
+	/* Data for the neighbour itself, to where its probes go too */
+	if(type != PKT_PROBE && to == relay && relay->status.udp_confirmed && !sockaddrcmp(sa, &relay->address)) {
+		loss_way_t *way = loss_way(relay, sa->sa.sa_family);
+
+		if(way) {
+			way->sent++;
 		}
 	}
 
@@ -1060,7 +1444,7 @@ bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t
 		if(!from->status.validkey) {
 			from->status.validkey = true;
 			from->status.waitingforkey = false;
-			logger(DEBUG_META, LOG_INFO, "SPTPS key exchange with %s (%s) successful", from->name, from->hostname);
+			logger(DEBUG_META, LOG_INFO, "SPTPS key exchange with %s (%s) successful, cipher suite %s", from->name, from->hostname, sptps_cipher_suite_name(from->sptps.cipher_suite));
 		}
 
 		return true;
@@ -1092,9 +1476,24 @@ bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t
 		return true;
 	}
 
+	if(type == PKT_COUNT) {
+		rx_data = true;         /* the sender counts it as data on this hop */
+		gettimeofday(&now, NULL);       /* it can be as old as the packet before, and this measures a time */
+		loss_pair_count_h(from, data, len);
+		return true;
+	}
+
 	if(type & ~(PKT_COMPRESSED | PKT_MAC)) {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Unexpected SPTPS record type %d len %d from %s (%s)", type, len, from->name, from->hostname);
 		return false;
+	}
+
+	rx_data = true;
+
+	if(loss_pair_received(from) && from->status.validkey && from->sptps.outstate) {
+		uint8_t record[LOSS_COUNT_SIZE];
+		loss_pair_fill(from, record);
+		sptps_send_record(&from->sptps, PKT_COUNT, record, sizeof(record));
 	}
 
 	/* Check if we have the headers we need */
@@ -1162,12 +1561,21 @@ static void try_sptps(node_t *n) {
 
 	logger(DEBUG_TRAFFIC, LOG_INFO, "No valid key known yet for %s (%s)", n->name, n->hostname);
 
+	/* How long to wait before we ask again. If our REQ_KEY crossed his, and his tincd does not know whose
+	   request counts then (see req_key_ext_h()), each of us answers the other one and no key comes of it.
+	   Were we both to ask again at the same moment, that would go on for ever. So the node whose name
+	   comes second waits longer: the first one asks alone, and gets its answer. */
+	const int timeout = strcmp(myself->name, n->name) < 0 ? 10 : 13;
+
 	if(!n->status.waitingforkey) {
 		send_req_key(n);
-	} else if(n->last_req_key + 10 < now.tv_sec) {
-		logger(DEBUG_ALWAYS, LOG_DEBUG, "No key from %s after 10 seconds, restarting SPTPS", n->name);
+	} else if(n->last_req_key + timeout < now.tv_sec) {
+		logger(DEBUG_ALWAYS, LOG_DEBUG, "No key from %s after %d seconds, restarting SPTPS", n->name, timeout);
 		sptps_stop(&n->sptps);
 		n->status.waitingforkey = false;
+		send_req_key(n);
+	} else if(req_key_way_changed(n)) {
+		logger(DEBUG_ALWAYS, LOG_DEBUG, "No key from %s yet, and the way to it has changed: asking again", n->name);
 		send_req_key(n);
 	}
 
@@ -1175,6 +1583,21 @@ static void try_sptps(node_t *n) {
 }
 
 static void send_udp_probe_packet(node_t *n, size_t len) {
+	if(n->direct_path == DIRECT_PATH_TCP || !path_udp_any(n)) {
+		return; /* DirectPath = tcp or PathOrder without udp: no UDP to it, the keepalive probes included */
+	}
+
+	/* n's own packet named this address, and nothing was answered from there: one small question a second, of its own kind */
+	const bool unproven = n->udp_moved && path_tx_addr && !sockaddrcmp(path_tx_addr, &n->address);
+
+	if(unproven) {
+		if(!may_ask_where_it_moved(n)) {
+			return;
+		}
+
+		len = MIN_PROBE_SIZE;
+	}
+
 	vpn_packet_t packet;
 
 	if(len > sizeof(packet.data)) {
@@ -1186,12 +1609,58 @@ static void send_udp_probe_packet(node_t *n, size_t len) {
 	packet.offset = DEFAULT_PACKET_OFFSET;
 	memset(DATA(&packet), 0, 14);
 	randomize(DATA(&packet) + 14, len - 14);
+	DATA(&packet)[LOSS_MARK] = LOSS_ASKED;
+	mark_question(n, DATA(&packet));
+
+	if(quick_question) {
+		DATA(&packet)[LINE_MARK + 3] |= QUICK_QUESTION;
+	}
+
+	if(unproven) {
+		memcpy(DATA(&packet) + LINE_MARK, n->udp_moved_mark, sizeof(n->udp_moved_mark));
+	}
+
 	packet.len = len;
 	packet.priority = 0;
+
+	/* It says how much data went the way it goes itself: to the address it is meant for, or to the confirmed one */
+	if(n->status.sptps && !quick_question && (path_tx_addr || (n->status.udp_confirmed && !n->status.send_locally))) {
+		loss_fill_probe(n, path_tx_addr ? path_tx_addr->sa.sa_family : n->address.sa.sa_family, DATA(&packet));
+	}
 
 	logger(DEBUG_TRAFFIC, LOG_INFO, "Sending UDP probe length %lu to %s (%s)", (unsigned long)len, n->name, n->hostname);
 
 	send_udppacket(n, &packet);
+}
+
+/* PathOrder stage 2: a probe to n at sa, whatever n->address is */
+void path_send_probe(node_t *n, const sockaddr_t *sa) {
+	path_tx_addr = sa;
+	path_tx_sock = path_udp_sock(n, sa);
+	send_udp_probe_packet(n, MIN_PROBE_SIZE);
+	path_tx_addr = NULL;
+}
+
+static void probe_at(node_t *n, const sockaddr_t *sa, size_t sock, size_t len) {
+	if(sa->sa.sa_family == AF_INET || sa->sa.sa_family == AF_INET6) {
+		path_tx_addr = sa;
+		path_tx_sock = sock;
+		send_udp_probe_packet(n, len);
+		path_tx_addr = NULL;
+	}
+}
+
+/* Ask n at the address we know, and at the one we were told if there is one: are you there, for packets of this size? */
+void ask_moved_peer(node_t *n, const sockaddr_t *told, size_t len) {
+	const sockaddr_t known = n->address;
+	quick_question = true;
+	probe_at(n, &known, n->sock, len);
+
+	if(told && sockaddrcmp(told, &known)) {
+		probe_at(n, told, path_udp_sock(n, told), len);
+	}
+
+	quick_question = false;
 }
 
 // This function tries to establish a UDP tunnel to a node so that packets can be sent.
@@ -1232,13 +1701,34 @@ static void try_udp(node_t *n) {
 	               ? udp_discovery_keepalive_interval
 	               : udp_discovery_interval;
 
+	/* No answer to the last one: it got lost, or this way is dead. Ask every second until we know. */
+	const bool missing = n->status.udp_confirmed && n->status.ping_sent;
+
+	if(missing && interval > 1) {
+		interval = 1;
+	}
+
 	if(ping_tx_elapsed.tv_sec >= interval) {
+		if(!missing) {
+			n->udp_silent = 0;
+		} else if(!n->udp_silent++) {
+			/* 0 if somebody wanted a probe at once (probe_udp(), neighbour_link.c) */
+			n->udp_silent_since = timerisset(&n->udp_ping_sent) ? n->udp_ping_sent.tv_sec : now.tv_sec;
+		} else if(n->udp_silent >= UDP_SILENT_PROBES && now.tv_sec - n->udp_silent_since >= UDP_SILENT_TIME) {
+			udp_probe_timeout_handler(n);
+		}
+
 		gettimeofday(&now, NULL);
 		n->udp_ping_sent = now; // a probe in flight
 		n->status.ping_sent = true;
 		send_udp_probe_packet(n, MIN_PROBE_SIZE);
 
-		if(localdiscovery && !n->status.udp_confirmed && n->prevedge) {
+		if(n->udp_moved) {
+			const sockaddr_t there = n->address;
+			probe_at(n, &there, n->sock, MIN_PROBE_SIZE);   /* the one above may go to another */
+		}
+
+		if(localdiscovery && !n->status.udp_confirmed && !n->status.udp_pinned && node_knob(n, KNOB_UDP_PULL) && n->prevedge) {
 			n->status.send_locally = true;
 			send_udp_probe_packet(n, MIN_PROBE_SIZE);
 			n->status.send_locally = false;
@@ -1356,6 +1846,10 @@ static void try_mtu(node_t *n) {
 		return;
 	}
 
+	if(node_mtu_just_forgotten(n)) {
+		return;
+	}
+
 	/* mtuprobes == 0..19: initial discovery, send bursts with 1 second interval, mtuprobes++
 	   mtuprobes ==    20: fix MTU, and go to -1
 	   mtuprobes ==    -1: send one maxmtu and one maxmtu+1 probe every pinginterval
@@ -1390,6 +1884,7 @@ static void try_mtu(node_t *n) {
 		logger(DEBUG_TRAFFIC, LOG_INFO, "Decrease in PMTU to %s (%s) detected, restarting PMTU discovery", n->name, n->hostname);
 		n->mtuprobes = 0;
 		n->minmtu = 0;
+		n->mtu_forget_due = false;
 	}
 
 	if(n->mtuprobes < 0) {
@@ -1471,16 +1966,21 @@ static void try_mtu(node_t *n) {
 */
 
 static void try_tx_sptps(node_t *n, bool mtu) {
+	n->path_state.wanted = now;     /* PathOrder: the order probes it while it has traffic */
+
 	/* If n is a TCP-only neighbor, we'll only use "cleartext" PACKET
 	   messages anyway, so there's no need for SPTPS at all. */
 
-	if(n->connection && ((myself->options | n->options) & OPTION_TCPONLY)) {
+	if(tcponly_neighbour(n)) {
 		return;
 	}
 
 	/* Otherwise, try to do SPTPS authentication with n if necessary. */
 
 	try_sptps(n);
+
+	/* DirectPath: maybe punch a direct TCP connection to it */
+	direct_path_tick(n);
 
 	/* Do we need to statically relay packets? */
 
@@ -1497,12 +1997,17 @@ static void try_tx_sptps(node_t *n, bool mtu) {
 		return;
 	}
 
-	/* Otherwise, try to establish UDP connectivity. */
+	/* Otherwise, try to establish UDP connectivity, unless DirectPath = tcp or PathOrder names no udp entry. */
 
-	try_udp(n);
+	if(n->direct_path != DIRECT_PATH_TCP && path_udp_any(n)) {
+		/* With PathOrder the order probes each family itself (path_order.c) */
+		if(!path_engine_on(n)) {
+			try_udp(n);
+		}
 
-	if(mtu) {
-		try_mtu(n);
+		if(mtu) {
+			try_mtu(n);
+		}
 	}
 
 	/* If we don't have UDP connectivity (yet), we need to use a dynamic relay (nexthop)
@@ -1535,6 +2040,27 @@ static void try_tx_legacy(node_t *n, bool mtu) {
 
 	if(mtu) {
 		try_mtu(n);
+	}
+}
+
+/* UDPKeepalive: tinc sends UDP probes only while it sends a node data (try_tx), so an idle pair sends no UDP at
+   all and a NAT on the way forgets the mapping; the first packet the other side sends then gets dropped. For each
+   reachable node with UDPKeepalive set, act as if there were traffic once that many seconds passed without a probe.
+   Called from the periodic handler (every 5 seconds), so the interval is rounded up to that. */
+void udp_keepalive_all(void) {
+	for splay_each(node_t, n, &node_tree) {
+		if(n == myself || n->udp_keepalive <= 0 || !n->status.reachable) {
+			continue;
+		}
+
+		struct timeval elapsed;
+
+		timersub(&now, &n->udp_ping_sent, &elapsed);
+
+		if(elapsed.tv_sec >= n->udp_keepalive) {
+			logger(DEBUG_TRAFFIC, LOG_DEBUG, "UDPKeepalive: probing %s after %ld idle seconds", n->name, (long)elapsed.tv_sec);
+			try_tx(n, false);
+		}
 	}
 }
 
@@ -1715,6 +2241,41 @@ static node_t *try_harder(const sockaddr_t *from, const vpn_packet_t *pkt) {
 	return match;
 }
 
+/* A packet for us, from an address we do not believe (yet). It can be from a relay that has confirmed our UDP address
+   while we have not confirmed its own, say because our PathOrder starts with TCP. Such a relay goes on sending by UDP,
+   so do not drop what it brings: the source's own SPTPS check decides. We learn nothing from the address.
+   held is the node we suppose at that address, if any. Returns false if the packet is not accepted. */
+static bool receive_from_unknown_relay(node_t *held, node_t *from, const sockaddr_t *addr, vpn_packet_t *pkt) {
+	/* PathOrder: no UDP in a family without a udp entry, neither from the source nor from the one who brings it */
+	if(!path_udp_allowed(from, addr->sa.sa_family) || (held && !path_udp_allowed(held, addr->sa.sa_family))) {
+		return false;
+	}
+
+	if(!sptps_verify_datagram(&from->sptps, DATA(pkt), pkt->len - pkt->offset)) {
+		return false;
+	}
+
+	pkt->len -= pkt->offset;
+
+	/* As for any relayed packet: help the sender to reach us directly, and to find the MTU */
+	send_udp_info(myself, from);
+
+	rx_unknown_relay = true;
+	rx_data = false;
+	bool received = receive_udppacket(from, pkt);
+	rx_unknown_relay = false;
+
+	if(rx_data) {
+		loss_received(held, addr);
+	}
+
+	if(received) {
+		send_mtu_info(myself, from, MTU);
+	}
+
+	return true;
+}
+
 static void handle_incoming_vpn_packet(listen_socket_t *ls, vpn_packet_t *pkt, sockaddr_t *addr) {
 	char *hostname;
 	node_id_t nullid = {0};
@@ -1726,6 +2287,7 @@ static void handle_incoming_vpn_packet(listen_socket_t *ls, vpn_packet_t *pkt, s
 	// Try to figure out who sent this packet.
 
 	node_t *n = lookup_node_udp(addr);
+	node_t *held = n;
 
 	if(n && !n->status.udp_confirmed) {
 		n = NULL;        // Don't believe it if we don't have confirmation yet.
@@ -1743,6 +2305,20 @@ static void handle_incoming_vpn_packet(listen_socket_t *ls, vpn_packet_t *pkt, s
 					n = from;
 				} else {
 					goto skip_harder;
+				}
+			} else if(from && from != myself && from->status.sptps && !memcmp(DSTID(pkt), &myself->id, sizeof(myself->id))) {
+				if(receive_from_unknown_relay(held, from, addr, pkt)) {
+					return;
+				}
+
+				goto skip_harder;
+			} else if(from) {
+				// A packet to pass on: the lookup above can have found another node at the same address.
+				n = lookup_node_udp_id(addr, SRCID(pkt));
+
+				// We confirm an address only of a node that we have something for ourselves. Its probes will do here.
+				if(!n && (to = lookup_node_id(DSTID(pkt))) && to != myself) {
+					n = loss_heard_at(from, addr);
 				}
 			}
 		}
@@ -1762,6 +2338,12 @@ skip_harder:
 			free(hostname);
 		}
 
+		return;
+	}
+
+	/* PathOrder: UDP from n in a family without a udp entry is ignored: no answer, no data */
+	if(!path_udp_allowed(n, addr->sa.sa_family)) {
+		logger(DEBUG_TRAFFIC, LOG_INFO, "Ignoring UDP packet from %s (%s): PathOrder names no udp entry of its address family", n->name, n->hostname);
 		return;
 	}
 
@@ -1802,6 +2384,10 @@ skip_harder:
 			return;
 		}
 
+		if(own_packet_came_back(to, from)) {
+			return;
+		}
+
 		/* The packet is supposed to come from the originator or its static relay
 		   (i.e. with no dynamic relays in between).
 		   If it did not, "help" the static relay by sending it UDP info.
@@ -1824,14 +2410,56 @@ skip_harder:
 		from = n;
 	}
 
-	if(!receive_udppacket(from, pkt)) {
+	path_rx_addr = direct ? addr : NULL;
+	rx_data = false;
+	path_rx_sock = ls - listen_socket;
+	rx_late_answer = false;
+	const size_t came = pkt->len;
+	bool received = receive_udppacket(from, pkt);
+	path_rx_addr = NULL;
+
+	if(rx_data && from->status.sptps) {
+		loss_received(n, addr);
+	}
+
+	if(!received) {
 		return;
 	}
 
-	n->sock = ls - listen_socket;
+	/* It is genuine, unless it was a handshake record before there are keys: those are not verified
+	   one by one. PathOrder's own packets to this address leave by the socket it reached. */
+	if(direct && n->sptps.instate) {
+		path_udp_came(n, addr, ls - listen_socket);
+	}
 
-	if(direct && sockaddrcmp(addr, &n->address)) {
-		update_node_udp(n, addr);
+	/* PathOrder: n->address may stay in another family than this packet's: so does its socket */
+	if(!path_engine_on(n) || ls->sa.sa.sa_family == n->address.sa.sa_family) {
+		n->sock = ls - listen_socket;
+	}
+
+	/* PathOrder: another family's address is kept for that family, n->address stays */
+	if(direct && !rx_late_answer && sockaddrcmp(addr, &n->address) && path_udp_moves(n, addr)) {
+		const sockaddr_t before = n->address;
+		const bool known = before.sa.sa_family == AF_INET || before.sa.sa_family == AF_INET6;
+		const length_t mtu = n->udp_moved ? n->udp_moved_mtu : n->minmtu;
+
+		/* receive_udppacket() has checked its key and its number: a repeated one does not come so far.
+		   A legacy node gets no question of its own, but PathOrder waits for its answer, too. Without PathOrder it
+		   may be one that never answers, and it gets our data as ever. */
+		if(update_node_udp_from(n, addr, KNOB_UDP_PASSIVE, "its own packet") && known && !sockaddrcmp(addr, &n->address)
+		                && (n->status.sptps || path_engine_on(n))) {
+			const int wait = node_moved_itself(n, &before, mtu, n->status.sptps && n->sptps.instate ? came : 0);
+
+			if(!wait) {
+				ask_where_it_moved(n);
+			} else if(wait > 0) {
+				timeout_add(&n->udp_moved_timer, ask_where_it_moved, n, &(struct timeval) {
+					wait / 1000, wait % 1000 * 1000
+				});
+			} else {
+				timeout_del(&n->udp_moved_timer);
+			}
+		}
 	}
 
 	/* If the packet went through a relay, help the sender find the appropriate MTU

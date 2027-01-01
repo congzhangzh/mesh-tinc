@@ -132,6 +132,33 @@ rsa_t *rsa_set_hex_private_key(const char *n, const char *e, const char *d) {
 // Read PEM RSA keys
 
 #if OPENSSL_VERSION_MAJOR >= 3
+// Through a memory BIO, never a FILE handed to OpenSSL: on Windows an OpenSSL built against another
+// C runtime cannot use our FILE ("OPENSSL_Uplink: no OPENSSL_Applink", the MSVC build with the OpenSSL wrap).
+static BIO *read_rest_to_bio(FILE *fp) {
+	BIO *bio = BIO_new(BIO_s_mem());
+
+	if(!bio) {
+		return NULL;
+	}
+
+	char buf[4096];
+	size_t len;
+
+	while((len = fread(buf, 1, sizeof(buf), fp)) > 0) {
+		if(BIO_write(bio, buf, (int)len) != (int)len) {
+			BIO_free(bio);
+			return NULL;
+		}
+	}
+
+	if(ferror(fp)) {
+		BIO_free(bio);
+		return NULL;
+	}
+
+	return bio;
+}
+
 static rsa_t *read_key_from_pem(FILE *fp, int selection) {
 	rsa_t *rsa = NULL;
 	OSSL_DECODER_CTX *ctx = OSSL_DECODER_CTX_new_for_pkey(&rsa, "PEM", NULL, "RSA", selection, NULL, NULL);
@@ -141,7 +168,9 @@ static rsa_t *read_key_from_pem(FILE *fp, int selection) {
 		return NULL;
 	}
 
-	bool ok = OSSL_DECODER_from_fp(ctx, fp);
+	BIO *bio = read_rest_to_bio(fp);
+	bool ok = bio && OSSL_DECODER_from_bio(ctx, bio);
+	BIO_free(bio);
 	OSSL_DECODER_CTX_free(ctx);
 
 	if(!ok) {

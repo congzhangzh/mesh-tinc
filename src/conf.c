@@ -145,6 +145,80 @@ config_t *lookup_config_next(splay_tree_t *config_tree, const config_t *cfg) {
 	return NULL;
 }
 
+/* Whether file is in the directory dir, given as SLASH "name" SLASH. The one it is in, not one further up: a network
+   can have any name. */
+static bool file_in(const char *file, const char *dir) {
+	const char *last = strrchr(file, *SLASH);
+	const size_t len = strlen(dir);
+
+	return last && (size_t)(last + 1 - file) >= len && !strncmp(last + 1 - len, dir, len);
+}
+
+/* Where a config line comes from: -1 hosts/<myself>, 1 tinc.conf, 2 conf.d, 3 the command line */
+static int config_rank(const config_t *cfg) {
+	if(!cfg->file) {
+		return 3;
+	}
+
+	if(file_in(cfg->file, SLASH "hosts" SLASH)) {
+		return -1;
+	}
+
+	return file_in(cfg->file, SLASH "conf.d" SLASH) ? 2 : 1;
+}
+
+/* a wins over b: a higher rank, or the same rank and later (file name order, then line) */
+static bool config_wins(const config_t *a, int ra, const config_t *b, int rb) {
+	if(ra != rb) {
+		return ra > rb;
+	}
+
+	int c = (a->file && b->file) ? strcmp(a->file, b->file) : 0;
+	return c > 0 || (c == 0 && a->line > b->line);
+}
+
+const char *config_where(const config_t *cfg) {
+	return cfg->file ? cfg->file : "the command line";
+}
+
+/* The line that counts of a variable that holds for this node as a whole: the command line wins over conf.d, conf.d
+   over tinc.conf, and the later line over the earlier one. (lookup_config() gives the lowest line number, whatever
+   the file.) One in this node's own host file does not count: in_host_file is what the log says about it. */
+const config_t *lookup_config_node_wide(const char *variable, const char *in_host_file) {
+	const config_t *chosen = NULL;
+	int chosen_rank = 0;
+
+	for(const config_t *cfg = lookup_config(&config_tree, variable); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
+		int rank = config_rank(cfg);
+
+		if(rank < 0) {
+			logger(DEBUG_ALWAYS, LOG_WARNING, "%s in %s line %d %s", variable, config_where(cfg), cfg->line, in_host_file);
+			continue;
+		}
+
+		if(!chosen || config_wins(cfg, rank, chosen, chosen_rank)) {
+			chosen = cfg;
+			chosen_rank = rank;
+		}
+	}
+
+	if(!chosen) {
+		return NULL;
+	}
+
+	for(const config_t *cfg = lookup_config(&config_tree, variable); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
+		const int rank = config_rank(cfg);
+
+		if(cfg != chosen && rank >= 0) {
+			/* A default in tinc.conf and the choice in conf.d is normal use */
+			const int level = chosen_rank == 2 && rank == 1 ? LOG_INFO : LOG_WARNING;
+			logger(DEBUG_ALWAYS, level, "%s is given more than once: using %s line %d, ignoring %s line %d", variable, config_where(chosen), chosen->line, config_where(cfg), cfg->line);
+		}
+	}
+
+	return chosen;
+}
+
 bool get_config_bool(const config_t *cfg, bool *result) {
 	if(!cfg) {
 		return false;
@@ -249,7 +323,8 @@ config_t *parse_config_line(char *line, const char *fname, int lineno) {
 
 	eol = line + strlen(line);
 
-	while(eol > line && strchr("\t ", *--eol)) {
+	while(eol > line && strchr("\t ", eol[-1])) {
+		--eol;
 		*eol = '\0';
 	}
 
@@ -402,9 +477,11 @@ bool read_server_config(splay_tree_t *config_tree) {
 	snprintf(dname, sizeof(dname), "%s" SLASH "conf.d", confbase);
 	DIR *dir = opendir(dname);
 
-	if(!dir && errno == ENOENT) {
-		return true;
-	} else {
+	if(!dir) {
+		if(errno == ENOENT) {
+			return true;
+		}
+
 		logger(DEBUG_ALWAYS, LOG_ERR, "Failed to read `%s': %s", dname, strerror(errno));
 		return false;
 	}
@@ -419,16 +496,19 @@ bool read_server_config(splay_tree_t *config_tree) {
 		if(l > 5 && !strcmp(".conf", & ep->d_name[ l - 5 ])) {
 			if((size_t)snprintf(fname, sizeof(fname), "%s" SLASH "%s", dname, ep->d_name) >= sizeof(fname)) {
 				logger(DEBUG_ALWAYS, LOG_ERR, "Pathname too long: %s/%s", dname, ep->d_name);
+				closedir(dir);
 				return false;
 			}
 
 			if(!read_config_file(config_tree, fname, true)) {
 				logger(DEBUG_ALWAYS, LOG_ERR, "Failed to read `%s': %s", fname, strerror(errno));
+				closedir(dir);
 				return false;
 			}
 		}
 	}
 
+	closedir(dir);
 	return true;
 }
 

@@ -139,6 +139,8 @@ rsa_t *rsa_generate(size_t bits, unsigned long exponent) {
 // Write PEM RSA keys
 
 #if OPENSSL_VERSION_MAJOR >= 3
+// Through a memory BIO, never a FILE handed to OpenSSL: on Windows an OpenSSL built against another
+// C runtime cannot use our FILE ("OPENSSL_Uplink: no OPENSSL_Applink", the MSVC build with the OpenSSL wrap).
 static bool write_key_to_pem(const rsa_t *rsa, FILE *fp, int selection) {
 	OSSL_ENCODER_CTX *enc = OSSL_ENCODER_CTX_new_for_pkey(rsa, selection, "PEM", NULL, NULL);
 
@@ -147,7 +149,16 @@ static bool write_key_to_pem(const rsa_t *rsa, FILE *fp, int selection) {
 		return false;
 	}
 
-	bool ok = OSSL_ENCODER_to_fp(enc, fp);
+	BIO *bio = BIO_new(BIO_s_mem());
+	bool ok = bio && OSSL_ENCODER_to_bio(enc, bio);
+
+	if(ok) {
+		char *data = NULL;
+		long len = BIO_get_mem_data(bio, &data);
+		ok = len > 0 && fwrite(data, 1, (size_t)len, fp) == (size_t)len;
+	}
+
+	BIO_free(bio);
 	OSSL_ENCODER_CTX_free(enc);
 
 	if(!ok) {

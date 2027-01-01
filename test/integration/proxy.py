@@ -386,6 +386,32 @@ with mp.Client(("127.0.0.1", {port}), family="AF_INET") as client:
     return util.temp_file(code)
 
 
+def connection_line(node: Tinc, peer: Tinc) -> str:
+    """Return the line of `dump connections` for the meta connection to peer."""
+
+    for _ in range(50):
+        out, _ = node.cmd("dump", "connections")
+        for line in out.splitlines():
+            if line.startswith(f"{peer} at "):
+                return line
+        time.sleep(0.1)
+
+    raise RuntimeError(f"no meta connection from {node} to {peer}")
+
+
+def check_dump_proxy(foo: Tinc, bar: Tinc, proxy: str) -> None:
+    """Check that dump connections shows the proxy used for each connection."""
+
+    log.info("dump connections shows proxy %s", proxy)
+    out, _ = foo.cmd("dump", "connections")
+    for line in out.splitlines():
+        if line.startswith("<control> at "):
+            check.true(line.endswith(" proxy -"))
+
+    check.true(connection_line(foo, bar).endswith(f" proxy {proxy}"))
+    check.true(connection_line(bar, foo).endswith(" proxy -"))
+
+
 def test_proxy(ctx: Test, handler: T.Type[ProxyServer], user="", passw="") -> None:
     """Test socks proxy support."""
 
@@ -395,6 +421,8 @@ def test_proxy(ctx: Test, handler: T.Type[ProxyServer], user="", passw="") -> No
         for node in foo, bar:
             node.cmd("set", "Sandbox", "high")
 
+    # Only foo may connect, so that the meta connection goes through the proxy
+    bar.cmd("set", "AutoConnect", "no")
     bar.add_script(Script.TINC_UP)
     bar.start()
 
@@ -414,11 +442,14 @@ def test_proxy(ctx: Test, handler: T.Type[ProxyServer], user="", passw="") -> No
         foo[Script.TINC_UP].wait()
         time.sleep(1)
 
-        foo.cmd("stop")
-        bar.cmd("stop")
+        try:
+            check_dump_proxy(foo, bar, handler.name)
+        finally:
+            foo.cmd("stop")
+            bar.cmd("stop")
 
-        server.shutdown()
-        worker.join()
+            server.shutdown()
+            worker.join()
 
 
 def test_proxy_exec(ctx: Test) -> None:

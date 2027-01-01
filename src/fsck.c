@@ -571,14 +571,19 @@ static bool check_keypairs(splay_tree_t *config, const char *name) {
 		priv_keyfile = NULL;
 	}
 
-#ifdef DISABLE_LEGACY
+	// The same question as tincd asks when it starts.
+	if(!ec_priv && ecdsa_private_key_required(config)) {
+		if(ecdsa_private_key_missing(config)) {
+			print_new_keys_cmd(KEY_ED25519, "ERROR: No Ed25519 private key found.");
+		} else {
+			// No advice to make a new key: that would give the node a new identity.
+			fprintf(stderr, "ERROR: The Ed25519 private key cannot be used, tincd will not start.\n");
+		}
 
-	if(!ec_priv) {
-		print_new_keys_cmd(KEY_ED25519, "ERROR: No Ed25519 private key found.");
 		return false;
 	}
 
-#else
+#ifndef DISABLE_LEGACY
 	rsa_t *rsa_priv = read_rsa_private_key(config, &priv_keyfile);
 
 	if(priv_keyfile) {

@@ -21,11 +21,19 @@
 
 #include "address_cache.h"
 #include "conf.h"
+#include "connection.h"
+#include "edge.h"
+#include "lookup.h"
 #include "names.h"
 #include "netutl.h"
 #include "xalloc.h"
 
 static const unsigned int NOT_CACHED = UINT_MAX;
+
+/* How long a name that was just asked can hold up its own last answer and the addresses below it.
+   All names are asked at the same time, so this is also the longest pause in a round, whatever the
+   number of names. */
+static const struct timeval NAME_PAUSE = {0, 300000};
 
 // Find edges pointing to this node, and use them to build a list of unique, known addresses.
 static struct addrinfo *get_known_addresses(node_t *n) {
@@ -62,14 +70,6 @@ static struct addrinfo *get_known_addresses(node_t *n) {
 	}
 
 	return ai;
-}
-
-static void free_known_addresses(struct addrinfo *ai) {
-	for(struct addrinfo *aip = ai, *next; aip; aip = next) {
-		next = aip->ai_next;
-		free(aip->ai_addr);
-		free(aip);
-	}
 }
 
 static unsigned int find_cached(address_cache_t *cache, const sockaddr_t *sa) {
@@ -116,7 +116,129 @@ void add_recent_address(address_cache_t *cache, const sockaddr_t *sa) {
 	}
 }
 
+/* Remember where to dial the node of this connection. An outgoing can be carried by a connection
+   the peer dialled (both ends have a ConnectTo): the port of that address is the random one the
+   peer dialled from, nobody listens there. Its edge has the port the peer listens on.
+   A hole punch is another matter: the port it came from is the one the peer's NAT opened. */
+void add_connection_address(address_cache_t *cache, const connection_t *c) {
+	bool peer_dialled = !c->status.dialled && !c->status.punch;
+
+	add_recent_address(cache, peer_dialled && c->edge ? &c->edge->address : &c->address);
+}
+
+/* An Address line: a name or a number, and perhaps a port. The default is that of the Port line. */
+static void parse_address_line(splay_tree_t *config_tree, const config_t *cfg, char **address, char **port) {
+	get_config_string(cfg, address);
+
+	char *space = strchr(*address, ' ');
+
+	if(space) {
+		*port = xstrdup(space + 1);
+		*space = 0;
+	} else if(!get_config_string(lookup_config(config_tree, "Port"), port)) {
+		*port = xstrdup("655");
+	}
+}
+
+typedef bool (*address_line_cb_t)(const char *address, const char *port, void *data);
+
+/* Call cb for each Address line, until it returns true. Returns the last result. */
+static bool for_address_lines(splay_tree_t *config_tree, address_line_cb_t cb, void *data) {
+	bool result = false;
+
+	for(config_t *cfg = lookup_config(config_tree, "Address"); cfg && !result; cfg = lookup_config_next(config_tree, cfg)) {
+		char *address, *port;
+		parse_address_line(config_tree, cfg, &address, &port);
+		result = cb(address, port, data);
+		free(address);
+		free(port);
+	}
+
+	return result;
+}
+
+static bool for_node_address_lines(const node_t *node, address_line_cb_t cb, void *data) {
+	splay_tree_t config_tree;
+	init_configuration(&config_tree);
+	read_host_config(&config_tree, node->name, false);
+	bool result = for_address_lines(&config_tree, cb, data);
+	splay_empty_tree(&config_tree);
+	return result;
+}
+
+static bool ask_line(const char *address, const char *port, void *data) {
+	(void)data;
+	lookup_ask(address, port, SOCK_STREAM);
+	return false;
+}
+
+static bool open_line(const char *address, const char *port, void *data) {
+	struct timeval asked;
+	struct timeval *last = data;
+
+	if(lookup_is_open(address, port, SOCK_STREAM, &asked) && timercmp(&asked, last, >)) {
+		*last = asked;
+	}
+
+	return false;
+}
+
+bool node_names_open(const node_t *node, struct timeval *asked) {
+	timerclear(asked);
+	for_node_address_lines(node, open_line, asked);
+	return timerisset(asked);
+}
+
+typedef struct line_t {
+	const char *address;
+	const char *port;
+} line_t;
+
+static bool same_line(const char *address, const char *port, void *data) {
+	const line_t *line = data;
+	return !strcmp(address, line->address) && !strcmp(port, line->port);
+}
+
+bool node_has_address_line(const node_t *node, const char *address, const char *port) {
+	line_t line = {address, port};
+	return for_node_address_lines(node, same_line, &line);
+}
+
+/* Should we wait for the answer to this name, before we go on with what we know? */
+static bool pause_for(address_cache_t *cache, const char *address, const char *port) {
+	struct timeval asked;
+
+	if(!cache->may_pause || !lookup_is_open(address, port, SOCK_STREAM, &asked)) {
+		return false;
+	}
+
+	timeradd(&asked, &NAME_PAUSE, &cache->pause_end);
+	return timercmp(&now, &cache->pause_end, <) && !timercmp(&now, &asked, <);
+}
+
+static struct addrinfo *reverse(struct addrinfo *ai) {
+	struct addrinfo *reversed = NULL;
+
+	while(ai) {
+		struct addrinfo *next = ai->ai_next;
+		ai->ai_next = reversed;
+		reversed = ai;
+		ai = next;
+	}
+
+	return reversed;
+}
+
 const sockaddr_t *get_recent_address(address_cache_t *cache) {
+	if(cache->done) {
+		return NULL;
+	}
+
+	// With TCPPull = no, neither the cache nor other nodes' edges: only the Address lines
+	if(!node_knob(cache->node, KNOB_TCP_PULL)) {
+		goto config;
+	}
+
 	// Check if there is an address in our cache of recently seen addresses
 	if(cache->tried < cache->data.used) {
 		return &cache->data.address[cache->tried++];
@@ -139,7 +261,7 @@ const sockaddr_t *get_recent_address(address_cache_t *cache) {
 
 				return sa;
 			} else {
-				free_known_addresses(cache->ai);
+				lookup_free(cache->ai);
 				cache->ai = NULL;
 			}
 		}
@@ -147,57 +269,44 @@ const sockaddr_t *get_recent_address(address_cache_t *cache) {
 		cache->tried++;
 	}
 
+config:
+
 	// Otherwise, check if there are any known Address statements
 	if(!cache->config_tree) {
 		cache->config_tree = create_configuration();
 		read_host_config(cache->config_tree, cache->node->name, false);
 		cache->cfg = lookup_config(cache->config_tree, "Address");
+
+		if(!cache->dont_ask) {
+			for_address_lines(cache->config_tree, ask_line, NULL);
+		}
 	}
 
 	while(cache->cfg && !cache->aip) {
 		char *address, *port;
-
-		get_config_string(cache->cfg, &address);
-
-		char *space = strchr(address, ' ');
-
-		if(space) {
-			port = xstrdup(space + 1);
-			*space = 0;
-		} else {
-			if(!get_config_string(lookup_config(cache->config_tree, "Port"), &port)) {
-				port = xstrdup("655");
-			}
-		}
+		parse_address_line(cache->config_tree, cache->cfg, &address, &port);
 
 		if(cache->ai) {
-			free_known_addresses(cache->ai);
+			lookup_free(cache->ai);
 		}
 
-		cache->aip = cache->ai = str2addrinfo(address, port, SOCK_STREAM);
+		/* tinc has always tried the addresses of a name from the last to the first */
+		cache->aip = cache->ai = reverse(lookup_name(address, port, SOCK_STREAM, false));
 
-		if(cache->ai) {
-			struct addrinfo *ai = NULL;
-
-			for(; cache->aip; cache->aip = cache->aip->ai_next) {
-				struct addrinfo *oai = ai;
-
-				ai = xzalloc(sizeof(*ai));
-				ai->ai_family = cache->aip->ai_family;
-				ai->ai_socktype = cache->aip->ai_socktype;
-				ai->ai_protocol = cache->aip->ai_protocol;
-				ai->ai_addrlen = cache->aip->ai_addrlen;
-				ai->ai_addr = xmalloc(ai->ai_addrlen);
-				memcpy(ai->ai_addr, cache->aip->ai_addr, ai->ai_addrlen);
-				ai->ai_next = oai;
-			}
-
-			freeaddrinfo(cache->ai);
-			cache->aip = cache->ai = ai;
+		if(lookup_is_open(address, port, SOCK_STREAM, NULL)) {
+			cache->name_open = true;
 		}
 
+		bool pause = pause_for(cache, address, port);
 		free(address);
 		free(port);
+
+		if(pause) {
+			/* Come back to this line: its last answer may be out of date */
+			lookup_free(cache->ai);
+			cache->aip = cache->ai = NULL;
+			return NULL;
+		}
 
 		cache->cfg = lookup_config_next(cache->config_tree, cache->cfg);
 	}
@@ -209,7 +318,7 @@ const sockaddr_t *get_recent_address(address_cache_t *cache) {
 			cache->aip = cache->aip->ai_next;
 			return sa;
 		} else {
-			free_known_addresses(cache->ai);
+			lookup_free(cache->ai);
 			cache->ai = NULL;
 		}
 	}
@@ -217,6 +326,7 @@ const sockaddr_t *get_recent_address(address_cache_t *cache) {
 	// We're all out of addresses.
 	exit_configuration(cache->config_tree);
 	cache->config_tree = NULL;
+	cache->done = true;
 
 	return NULL;
 }
@@ -244,6 +354,10 @@ address_cache_t *open_address_cache(node_t *node) {
 	cache->ai = NULL;
 	cache->aip = NULL;
 	cache->tried = 0;
+	cache->done = false;
+	cache->dont_ask = false;
+	cache->name_open = false;
+	cache->may_pause = false;
 	cache->data.version = ADDRESS_CACHE_VERSION;
 
 	if(cache->data.used > MAX_CACHED_ADDRESSES) {
@@ -260,7 +374,7 @@ void reset_address_cache(address_cache_t *cache) {
 	}
 
 	if(cache->ai) {
-		free_known_addresses(cache->ai);
+		lookup_free(cache->ai);
 	}
 
 	cache->config_tree = NULL;
@@ -268,6 +382,9 @@ void reset_address_cache(address_cache_t *cache) {
 	cache->ai = NULL;
 	cache->aip = NULL;
 	cache->tried = 0;
+	cache->done = false;
+	cache->dont_ask = false;
+	cache->name_open = false;
 }
 
 void close_address_cache(address_cache_t *cache) {
@@ -277,7 +394,7 @@ void close_address_cache(address_cache_t *cache) {
 	}
 
 	if(cache->ai) {
-		free_known_addresses(cache->ai);
+		lookup_free(cache->ai);
 	}
 
 	free(cache);

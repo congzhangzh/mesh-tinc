@@ -24,4 +24,8 @@ extern const char *const BUILD_DATE;
 extern const char *const BUILD_TIME;
 extern const char *const BUILD_VERSION;
 
+/* PathOrder's entry names, printed by tincd --version and tinc --version: tools that write
+   PathOrder lines look for this exact line before they use these names */
+#define PATH_ORDER_NAMES_LINE "PathOrder names: udp6 udp4 tcp6 tcp4\n"
+
 #endif

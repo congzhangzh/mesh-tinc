@@ -48,6 +48,138 @@ char *strip_weight(char *netstr) {
 	return netstr;
 }
 
+/* PathOrder, from the two dump nodes fields: "<source>:<entries>[!<why ignored>]" and the path in use */
+static void print_path_order(bool have_path, char *list, const char *inuse) {
+	if(!have_path) {
+		printf("Path order:   unknown (this tincd does not send it)\n");
+		return;
+	}
+
+	char *why = strchr(list, '!');
+
+	if(why) {
+		*why++ = 0;
+	}
+
+	char *entries = strchr(list, ':');
+
+	if(entries) {
+		*entries++ = 0;
+	} else {
+		entries = list;
+	}
+
+	const char *source = !strcmp(list, "host") ? "PathOrder in its host file"
+	                     : !strcmp(list, "node") ? "PathOrder in tinc.conf or conf.d"
+	                     : !strcmp(list, "default") ? "default"
+	                     : "no PathOrder: what AddressFamily and DirectPath amount to";
+	/* udp6,udp4 in the dump, "udp6, udp4" for people */
+	printf("Path order:   ");
+
+	for(const char *p = entries; *p; p++) {
+		fputs(*p == ',' ? ", " : (char[]) {
+			*p, 0
+		}, stdout);
+	}
+
+	printf(" (%s)\n", source);
+
+	if(why) {
+		const char *reason = !strcmp(why, "bad") ? "not a valid list"
+		                     : !strcmp(why, "empty") ? "no entry in this node's address families"
+		                     : !strcmp(why, "no-listen") ? "none of the listen addresses is in its families"
+		                     : why;
+		printf("PathOrder ignored: %s (see the log)\n", reason);
+	}
+
+	if(strcmp(inuse, "-")) {
+		printf("Path in use:  %s\n", inuse);
+	}
+}
+
+/* The round trip time of the path in use (milliseconds), or why there is none */
+static void print_rtt(bool have_path, const char *inuse, int rtt) {
+	if(rtt != -1) {
+		printf("RTT:          %d.%03d\n", rtt / 1000, rtt % 1000);
+	} else if(!have_path) {
+		return;         // An older tincd: it does not say which path is in use
+	} else if(!strncmp(inuse, "relay:", 6)) {
+		printf("RTT:          unknown, not measured through a relay (%s)\n", inuse + 6);
+	} else if(!strcmp(inuse, "none")) {
+		printf("RTT:          unknown, no path is up\n");
+	} else {
+		printf("RTT:          unknown, no probe on %s was answered yet\n", inuse);
+	}
+}
+
+/* One direction: "<lost>/<sent>/<seconds ago>", or "-" while there is no result yet */
+static void print_loss_part(const char *what, const char *part) {
+	unsigned long lost, sent;
+	long ago;
+
+	if(sscanf(part, "%lu/%lu/%ld", &lost, &sent, &ago) == 3 && sent) {
+		printf("%s %lu.%lu %% of %lu (%ld s ago)", what, lost * 100 / sent, lost * 1000 / sent % 10, sent, ago);
+	} else {
+		printf("%s not known yet", what);
+	}
+}
+
+/* How much of the data that goes straight between us and it by UDP gets lost: "udp4,to:...,from:...;udp6,..." */
+static void print_loss(char *list) {
+	if(!strcmp(list, "-")) {
+		return;
+	}
+
+	for(char *family = strtok(list, ";"); family; family = strtok(NULL, ";")) {
+		char *to = strstr(family, ",to:");
+		char *from = strstr(family, ",from:");
+		char *way = strstr(family, ",way:");
+
+		/* The pair: only our own data to it, by whatever way */
+		if(to && way && way < to) {
+			*to = 0;
+			char *over = strchr(way + 5, ':');
+
+			if(over) {
+				*over++ = 0;
+			}
+
+			char *rtt = over ? strstr(over, ",rtt:") : NULL;
+
+			if(rtt) {
+				*rtt = 0;
+				rtt += 5;
+			}
+
+			printf("Lost, all our data, now by %s over %s: ", way + 5, over ? over : "?");
+
+			if(!strcmp(to + 4, "silent")) {
+				printf("it does not tell any more what arrives\n");
+			} else {
+				print_loss_part("to it", to + 4);
+
+				if(rtt) {
+					printf(", round trip %s ms", rtt);
+				}
+
+				putchar('\n');
+			}
+
+			continue;
+		}
+
+		if(!to || !from) {
+			continue;
+		}
+
+		*to = *from = 0;
+		printf("Lost, %s:   ", family);
+		print_loss_part("to it", to + 4);
+		print_loss_part(", from it", from + 6);
+		putchar('\n');
+	}
+}
+
 static int info_node(int fd, const char *item) {
 	// Check the list of nodes
 	sendline(fd, "%d %d %s", CONTROL, REQ_DUMP_NODES, item);
@@ -64,6 +196,13 @@ static int info_node(int fd, const char *item) {
 	char port[4096];
 	char via[4096];
 	char nexthop[4096];
+	char datasuite[4096];
+	char metasuite[4096];
+	char pathlist[4096];
+	char pathuse[4096];
+	char loss[4096] = "-";
+	bool have_suites = false;
+	bool have_path = false;
 	int code, req, cipher, digest, maclength, compression, distance;
 	short int pmtu, minmtu, maxmtu;
 	unsigned int options;
@@ -73,23 +212,26 @@ static int info_node(int fd, const char *item) {
 	} status_union;
 	node_status_t status;
 	long int last_state_change;
-	int udp_ping_rtt;
+	int rtt;
 	uint64_t in_packets, in_bytes, out_packets, out_bytes;
 
 	while(recvline(fd, line, sizeof(line))) {
-		int n = sscanf(line, "%d %d %4095s %4095s %4095s port %4095s %d %d %d %d %x %"PRIx32" %4095s %4095s %d %hd %hd %hd %ld %d %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64, &code, &req, node, id, host, port, &cipher, &digest, &maclength, &compression, &options, &status_union.raw, nexthop, via, &distance, &pmtu, &minmtu, &maxmtu, &last_state_change, &udp_ping_rtt, &in_packets, &in_bytes, &out_packets, &out_bytes);
+		int n = sscanf(line, "%d %d %4095s %4095s %4095s port %4095s %d %d %d %d %x %"PRIx32" %4095s %4095s %d %hd %hd %hd %ld %d %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %4095s %4095s %4095s %4095s %4095s", &code, &req, node, id, host, port, &cipher, &digest, &maclength, &compression, &options, &status_union.raw, nexthop, via, &distance, &pmtu, &minmtu, &maxmtu, &last_state_change, &rtt, &in_packets, &in_bytes, &out_packets, &out_bytes, datasuite, metasuite, pathlist, pathuse, loss);
 
 		if(n == 2) {
 			break;
 		}
 
-		if(n != 24) {
+		// Older versions of tincd do not send the cipher suites, the PathOrder fields, nor what is lost
+		if(n != 24 && n != 26 && n != 28 && n != 29) {
 			fprintf(stderr, "Unable to parse node dump from tincd.\n");
 			return 1;
 		}
 
 		if(!strcmp(node, item)) {
 			found = true;
+			have_suites = n >= 26;
+			have_path = n >= 28;
 			break;
 		}
 	}
@@ -150,6 +292,10 @@ static int info_node(int fd, const char *item) {
 		printf(" udp_confirmed");
 	}
 
+	if(status.udp_pinned) {
+		printf(" udp_pinned");
+	}
+
 	printf("\n");
 
 	printf("Options:     ");
@@ -172,6 +318,13 @@ static int info_node(int fd, const char *item) {
 
 	printf("\n");
 	printf("Protocol:     %d.%d\n", PROT_MAJOR, OPTION_VERSION(options));
+
+	if(have_suites) {
+		printf("Cipher suite: data %s, meta %s\n", datasuite, metasuite);
+	}
+
+	print_path_order(have_path, pathlist, pathuse);
+
 	printf("Reachability: ");
 
 	if(!strcmp(host, "MYSELF")) {
@@ -184,14 +337,15 @@ static int info_node(int fd, const char *item) {
 		printf("unknown\n");
 	} else if(minmtu > 0) {
 		printf("directly with UDP\nPMTU:         %d\n", pmtu);
-
-		if(udp_ping_rtt != -1) {
-			printf("RTT:          %d.%03d\n", udp_ping_rtt / 1000, udp_ping_rtt % 1000);
-		}
 	} else if(!strcmp(nexthop, item)) {
 		printf("directly with TCP\n");
 	} else {
 		printf("none, forwarded via %s\n", nexthop);
+	}
+
+	if(strcmp(host, "MYSELF") && status.reachable) {
+		print_rtt(have_path, pathuse, rtt);
+		print_loss(loss);
 	}
 
 	printf("RX:           %"PRIu64" packets  %"PRIu64" bytes\n", in_packets, in_bytes);

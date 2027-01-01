@@ -197,13 +197,23 @@ size_t b64encode_tinc_urlsafe(const void *src, char *dst, size_t length) {
 #ifdef HAVE_WINDOWS
 const char *winerror(int err) {
 	static char buf[1024], *ptr;
+	wchar_t wbuf[512];
 
 	ptr = buf + snprintf(buf, sizeof(buf), "(%d) ", err);
 
-	if(!FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-	                  NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), ptr, sizeof(buf) - (ptr - buf), NULL)) {
-		strncpy(buf, "(unable to format errormessage)", sizeof(buf));
-	};
+	/* Windows writes the message in its own language. Ask for UTF-16 and print UTF-8 like the rest
+	   of tinc's output: the ANSI version would give the system code page (GBK on a Chinese Windows),
+	   which comes out garbled in a UTF-8 console or log. */
+	DWORD wlen = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+	                            NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), wbuf, sizeof(wbuf) / sizeof(*wbuf), NULL);
+	int len = wlen ? WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wlen, ptr, (int)(sizeof(buf) - (ptr - buf) - 1), NULL, NULL) : 0;
+
+	if(len <= 0) {
+		strncpy(buf, "(unable to format errormessage)", sizeof(buf) - 1);
+		buf[sizeof(buf) - 1] = '\0';
+	} else {
+		ptr[len] = '\0';
+	}
 
 	ptr = strchr(buf, '\r');
 

@@ -27,6 +27,7 @@
 #include "cipher.h"
 #include "digest.h"
 #include "event.h"
+#include "net_change.h"
 
 #define MAX_EVENTS_PER_LOOP 32
 
@@ -106,6 +107,7 @@ typedef struct vpn_packet_t {
 #define PKT_COMPRESSED 1
 #define PKT_MAC 2
 #define PKT_PROBE 4
+#define PKT_COUNT 8 /* only to nodes with PROT_MINOR 8 or more, others restart the key exchange */
 
 typedef struct listen_socket_t {
 	io_t tcp;
@@ -118,10 +120,55 @@ typedef struct listen_socket_t {
 #include "conf.h"
 #include "list.h"
 
+/* A connection that replaced another one and is lost within this time (in seconds): the peer
+   closed it, as its dial and ours crossed. */
+#define CROSSED_TIME 10
+
+/* A connection that lasted this long (in seconds) really worked. When it is lost, the peer probably restarts:
+   the first QUICK_ROUNDS failed rounds are only about a second apart. Or its computer does: for RESTART_TIME
+   seconds the wait does not grow. Not less than CROSSED_TIME: two nodes that dial each other must not go on
+   replacing each other's connections. */
+#define WORKED_TIME 10
+#define QUICK_ROUNDS 3
+#ifndef RESTART_TIME
+#define RESTART_TIME 120
+#endif
+
+typedef struct address_list_t {
+	sockaddr_t *address;
+	int count;
+} address_list_t;
+
+/* What an outgoing_t waits for while its timer (ev) runs */
+typedef enum outgoing_wait_t {
+	WAIT_ROUND,             /* the last round failed: for the next one */
+	WAIT_CROSSED,           /* our dial and the peer's crossed: for the next round too, but nothing else may start it */
+	WAIT_NAMES,             /* in the middle of a round: for a name that was asked a moment ago */
+} outgoing_wait_t;
+
 typedef struct outgoing_t {
 	struct node_t *node;
 	int timeout;
 	timeout_t ev;
+	outgoing_wait_t wait;
+	int quick;              /* how many of the next failed rounds are followed by a short wait */
+	time_t lost;            /* when a connection that had worked was lost last, 0 if never */
+	time_t crossed;         /* when our dial and the peer's last crossed, 0 if never */
+	bool connect_to;        /* a ConnectTo line made it: AutoConnect never drops it, it retries forever */
+
+	/* This round of dials */
+	address_list_t tried;
+	address_list_t late;    /* the addresses of names whose answer came during this round, or after it */
+	bool late_only;         /* the round is at its end: only late addresses are left */
+	bool failed;            /* the round has failed, and next_round is when the next one starts */
+	struct timeval next_round;
+	bool proxy_asked;
+
+	bool neighbour;         /* neighbour_link.c made it for one connection: it never dials again */
+	time_t spare;           /* since when that connection is not needed any more, 0 if it is */
+
+	int beside_tried;       /* net_change.c: how many addresses were tried beside the connection we have */
+	way_t way;              /* the way to the address dialled last */
 } outgoing_t;
 
 typedef struct ports_t {
@@ -159,11 +206,14 @@ extern bool do_prune;
 extern ports_t myport;
 extern bool device_standby;
 extern bool autoconnect;
+extern bool tcp_holepunch;
 extern bool disablebuggypeers;
 extern int contradicting_add_edge;
 extern int contradicting_del_edge;
 extern time_t last_config_check;
 
+extern uint8_t sptps_preferred_suite;
+extern uint16_t sptps_cipher_suites;
 extern char *proxyhost;
 extern char *proxyport;
 extern char *proxyuser;
@@ -186,9 +236,11 @@ extern char *scriptextension;
 #include "node.h"
 
 extern void retry_outgoing(outgoing_t *outgoing);
+extern void retry_outgoing_crossed(outgoing_t *outgoing, bool peer_connecting);
 extern void handle_incoming_vpn_data(void *data, int flags);
 extern void finish_connecting(struct connection_t *c);
 extern bool do_outgoing_connection(struct outgoing_t *outgoing);
+extern bool do_punch_connection(struct node_t *n, const sockaddr_t *sa, const sockaddr_t *local);
 extern void handle_new_meta_connection(void *data, int flags);
 extern void handle_new_unix_connection(void *data, int flags);
 extern int setup_listen_socket(const sockaddr_t *sa);
@@ -197,6 +249,7 @@ extern bool send_sptps_data(struct node_t *to, struct node_t *from, int type, co
 extern bool receive_sptps_record(void *handle, uint8_t type, const void *data, uint16_t len);
 extern void send_packet(struct node_t *n, vpn_packet_t *packet);
 extern void receive_tcppacket(struct connection_t *c, const char *buffer, size_t length);
+extern bool own_packet_came_back(struct node_t *to, const struct node_t *from);
 extern bool receive_tcppacket_sptps(struct connection_t *c, const char *buffer, size_t length);
 extern void broadcast_packet(const struct node_t *n, vpn_packet_t *packet);
 extern char *get_name(void) ATTR_MALLOC;
@@ -212,12 +265,17 @@ extern void terminate_connection(struct connection_t *c, bool report);
 extern bool node_read_ecdsa_public_key(struct node_t *n);
 extern void handle_device_data(void *data, int flags);
 extern void handle_meta_connection_data(struct connection_t *c);
+extern void flush_meta(struct connection_t *c);
 extern void regenerate_key(void);
 extern void purge(void);
 extern void retry(void);
 extern int reload_configuration(void);
-extern void load_all_nodes(void);
+extern void load_all_nodes(bool starting);
+extern void udp_pin_answered(void);
+extern void udp_unconfirm(struct node_t *n);
+extern void ask_moved_peer(struct node_t *n, const sockaddr_t *told, size_t len);
 extern void try_tx(struct node_t *n, bool mtu);
+extern void udp_keepalive_all(void);
 extern void tarpit(int fd);
 
 #ifndef HAVE_WINDOWS

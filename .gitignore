@@ -56,3 +56,7 @@ heaptrack.*
 /subprojects/*
 !/subprojects/*.wrap
 __pycache__
+/packaging/pypi/COPYING
+/packaging/pypi/COPYING.README
+/packaging/pypi/src/mesh_tinc/dist/
+/packaging/pypi/dist/

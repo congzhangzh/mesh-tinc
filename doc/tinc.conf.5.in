@@ -299,6 +299,9 @@ When combined with the IndirectData option,
 packets for nodes for which we do not have a meta connection with are also dropped.
 .It Va Ed25519PrivateKeyFile Li = Ar filename Po Pa @sysconfdir@/tinc/ Ns Ar NETNAME Ns Pa /ed25519_key.priv Pc
 The file in which the private Ed25519 key of this tinc daemon resides.
+If this file is there but no usable key can be read from it, or if this variable names a file that does not exist,
+.Nm tincd
+does not start, even if there is an RSA key.
 .It Va Forwarding Li = off | internal | kernel Po internal Pc Bq experimental
 This option selects the way indirect packets are forwarded.
 .Bl -tag -width indent
@@ -310,11 +313,13 @@ Incoming packets that are meant for another node are forwarded by tinc internall
 .Pp
 This is the default mode, and unless you really know you need another forwarding mode, don't change it.
 .It kernel
-Incoming packets using the legacy protocol are always sent to the TUN/TAP device,
+Incoming packets that this node can open are always sent to the TUN/TAP device,
 even if the packets are not for the local node.
 This is less efficient, but allows the kernel to apply its routing and firewall rules on them,
 and can also help debugging.
-Incoming packets using the SPTPS protocol are dropped, since they are end-to-end encrypted.
+With the SPTPS protocol these are the packets another node sent to this one;
+packets between two other nodes are end-to-end encrypted, and tinc forwards them as they are.
+Broadcast and multicast packets are not forwarded to the nodes behind this one.
 .El
 .It Va FWMark Li = Ar value Po 0 Pc Bq experimental
 When set to a non-zero value, all TCP and UDP sockets created by tinc will use the given value as the firewall mark.
@@ -394,6 +399,9 @@ tinc will reduce the number of accepted connections to only one per second,
 until the burst has passed.
 .It Va MaxTimeout Li = Ar seconds Pq 900
 This is the maximum delay before trying to reconnect to other tinc daemons.
+It grows by 5 seconds with each failed round.
+After a connection that lasted at least 10 seconds, the first three rounds are only about a second apart,
+and the delay begins to grow two minutes after the loss.
 .It Va Mode Li = router | switch | hub Pq router
 This option selects the way packets are routed to other daemons.
 .Bl -tag -width indent
@@ -432,10 +440,34 @@ If
 is
 .Li $HOST ,
 but no such environment variable exist, the hostname will be read using the gethostname() system call.
+.It Va NeighbourLink Li = yes | no Pq yes
+If the connections to all centers are lost, or do not answer,
+.Nm tinc
+dials the nodes in the same home (at a private address) that it would lose with them, though it reaches them directly by UDP.
+Only a node with a
+.Va ConnectTo
+does so, and only a node that has just answered a UDP probe is dialled, so that a stranger with the same address
+in another network does not learn our name.
+The connection is closed again when both ends have had a center for a minute.
+Where the operating system does not tell
+.Nm tinc
+about changes of the network (on all but Linux), a node that is lost before there was a doubt is not dialled.
+All computers of the home should run a version that knows this option:
+one with an older version that is the first to notice that the center is gone can stay lost until the center is back.
+Not done through a proxy or with
+.Va TunnelServer .
 .It Va PingInterval Li = Ar seconds Pq 60
 The number of seconds of inactivity that
 .Nm tinc
 will wait before sending a probe to the other end.
+On Linux
+.Nm tinc
+does not wait for that after a change of the network: when its packets to a neighbour go another way than before,
+or a cable or Wi-Fi link is back, it probes the neighbour at once,
+and makes a new connection beside the old one, in case that is dead.
+It also dials a neighbour again, beside the connection it has, when that one has not acknowledged anything
+for 2 seconds although data was sent: the neighbour can be on another network now.
+Not through a proxy.
 .It Va PingTimeout Li = Ar seconds Pq 5
 The number of seconds to wait for a response to pings or to allow meta
 connections to block. If the other end doesn't respond within this time,
@@ -555,14 +587,29 @@ tinc always assumes a node is reachable over UDP.
 Note that tinc will never use UDP with nodes that have
 .Va TCPOnly
 enabled.
-.It Va UDPDiscoveryKeepaliveInterval Li = Ar seconds Pq 9
+.It Va UDPDiscoveryKeepaliveInterval Li = Ar seconds Pq 5
 The minimum amount of time between sending UDP ping datagrams to check UDP connectivity once it has been established.
 Note that these pings are large, since they are used to verify link MTU as well.
+.It Va UDPLossLimit Li = Ar percent Pq 5
+If at least this much of the data that is sent directly to a node by UDP gets lost on its way,
+and the node can be reached by UDP over both IPv4 and IPv6,
+.Nm tinc
+tries the address family that is not in use with the real data.
+It keeps that one if it loses at most half as much, at least 3 percentage points less, and is not much slower.
+Otherwise it goes back at once.
+The family that comes first in
+.Va PathOrder
+gets another trial after 10 minutes, and later once per hour.
+Both nodes must know how to count what gets lost, and
+.Va PathOrder
+must be in effect for the node.
+0 switches this off.
 .It Va UDPDiscoveryInterval Li = Ar seconds Pq 2
 The minimum amount of time between sending UDP ping datagrams to try to establish UDP connectivity.
 .It Va UDPDiscoveryTimeout Li = Ar seconds Pq 30
 If tinc doesn't receive any UDP ping replies over the specified interval,
 it will assume UDP communication is broken and will fall back to TCP.
+It does so earlier when ten pings in a row, one per second, get no answer although there is data to send.
 .It Va UDPInfoInterval Li = Ar seconds Pq 5
 The minimum amount of time between sending periodic updates about UDP addresses, which are mostly useful for UDP hole punching.
 .It Va UDPRcvBuf Li = Ar bytes Pq 1048576
@@ -639,6 +686,11 @@ Can be anything from
 .Qq 0
 up to the length of the digest produced by the digest algorithm.
 This option only affects communication using the legacy protocol.
+.It Va NeighbourLink Li = yes | no Pq yes
+With no, we do not dial this host when a center is lost (see
+.Va NeighbourLink
+above). Good for a phone, which should not become the meeting point of the others.
+This host may still dial us.
 .It Va PMTU Li = Ar mtu Po 1514 Pc
 This option controls the initial path MTU to this node.
 .It Va PMTUDiscovery Li = yes | no Po yes Pc
@@ -705,8 +757,32 @@ from behind a masquerading firewall,
 or if UDP packet routing is disabled somehow.
 Setting this options also implicitly sets IndirectData.
 .Pp
+Nodes with this option can also reach each other through other nodes.
+For that, every node in between must run this version of tinc or a newer one:
+older versions can drop the packets without a word in the log.
+The nodes at the two ends can be older.
+.Pp
 Since version 1.0.10, tinc will automatically detect whether communication via
 UDP is possible or not.
+.It Va UDPRelay Li = yes | no Po no Pc Bq experimental
+Our own data for other nodes may be sent to this host, which passes it on, when that is better than the way without it:
+if nothing arrives by that way, if at least
+.Va UDPLossLimit
+of the data gets lost, or if there has been no direct way by UDP for a minute
+and the one over this host is shorter by at least a quarter and 20 ms.
+.Nm tinc
+tries it with the real data, and goes back if it is no better, or when this host does not answer any more.
+Not cured is a direct way that swallows the data in both directions while UDP probes still pass:
+a TCP connection stays dead there, as it does without this option.
+Such a host sees who sends how much to whom, but not what.
+Both this host and the receiver must have minor protocol version 8, and
+.Va PathOrder
+must be in effect for this host.
+This is a choice of this node, for its own data only.
+The node on the way that the map of the network gives needs no line here to be chosen for a node that is also reached directly,
+but only if nothing arrives, or if at least twice
+.Va UDPLossLimit
+gets lost.
 .It Va Weight Li = Ar weight
 If this variable is set, it overrides the weight given to connections made with
 another host. A higher
@@ -764,6 +840,11 @@ This script is started when a Subnet becomes unreachable.
 This script is started when a new invitation has been created.
 .It Pa @sysconfdir@/tinc/ Ns Ar NETNAME Ns Pa /invitation-accepted
 This script is started when an invitation has been used.
+The new node is told that it is accepted before the script runs, so it does not wait for it.
+It may therefore connect while the script is still running.
+This tincd answers it only once the script has finished,
+but another node that gets the new node's host configuration file from the script may not have it yet,
+or not all of it: then it refuses the new node until that tries again.
 .El
 .Pp
 The scripts are started without command line arguments, but can make use of certain environment variables.

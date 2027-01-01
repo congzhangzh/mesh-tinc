@@ -59,17 +59,23 @@ def run_tests(foo: Tinc, bar: Tinc) -> None:
     foo[bar.script_up].wait()
     check.nodes(foo, 2)
 
+    # foo dials bar again at once, because of its ConnectTo
     log.info("disconnect nodes")
     foo.add_script(bar.script_down)
     foo.cmd("disconnect", bar.name)
     foo[bar.script_down].wait()
-    check.nodes(foo, 1)
+    foo[bar.script_up].wait()
+    check.nodes(foo, 2)
 
-    log.info("second disconnect must fail")
+    log.info("without ConnectTo nobody dials, and disconnect must fail")
+    foo.cmd("del", "ConnectTo", bar.name)
+    foo[bar.script_down].wait()
+    check.nodes(foo, 1)
     _, err = foo.cmd("disconnect", bar.name, code=1)
     check.is_in("Could not disconnect", err)
 
     log.info("retry connections")
+    foo.cmd("add", "ConnectTo", bar.name)
     foo.cmd("retry")
     foo[bar.script_up].wait()
     check.nodes(foo, 2)
@@ -79,7 +85,9 @@ def run_tests(foo: Tinc, bar: Tinc) -> None:
     foo[bar.script_down].wait()
     foo.cmd("purge")
 
-    for command, result in ("nodes", 1), ("edges", 0), ("subnets", 4):
+    # bar stays a node: foo's ConnectTo still dials it (purge frees no node that an
+    # outgoing connection points at); its edges and subnets are gone
+    for command, result in ("nodes", 2), ("edges", 0), ("subnets", 4):
         out, _ = foo.cmd("dump", command)
         check.lines(out, result)
 

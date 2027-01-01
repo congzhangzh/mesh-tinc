@@ -181,6 +181,16 @@ The filename of the invitation, as well as the name of the node that is being in
 .It info Ar node | subnet | address
 Show information about a particular node, subnet or address.
 If an address is given, any matching subnet will be shown.
+For a node that is reached directly by UDP, the line
+.Qq Lost
+says how much of the data between it and this node got lost on that way, in each direction,
+once at least 200 packets were sent over at least 30 seconds.
+Both nodes must know how to count.
+The line
+.Qq Lost, all our data
+says the same of all data that this node sends to it, whatever way it takes, also by TCP or over other nodes,
+and which way that is now.
+A change of the way begins a new measurement.
 .It purge
 Purges all information remembered about unreachable nodes.
 .It debug Ar N
@@ -193,7 +203,9 @@ An optional debug level can be given that will be applied only for log messages 
 .It retry
 Forces
 .Xr tincd 8
-to try to connect to all uplinks immediately.
+to try to connect to all uplinks immediately,
+and to check if the connections it made are still alive.
+Those that are stay as they are.
 Usually
 .Xr tincd 8
 attempts to do this itself,

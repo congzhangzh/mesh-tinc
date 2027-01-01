@@ -1,64 +1,47 @@
-# About tinc
+# mesh-tinc
 
-Tinc is a peer-to-peer VPN daemon that supports VPNs with an arbitrary number of
-nodes. Instead of configuring tunnels, you give tinc the location and public key
-of a few nodes in the VPN. After making the initial connections to those nodes,
-tinc will learn about all other nodes on the VPN, and will make connections
-automatically. When direct connections are not possible, data will be forwarded
-by intermediate nodes.
+**Light, fast mesh: all your computers as one home network, for you and your AI.**
 
-Tinc can operate in several routing modes. In the default mode, "router", every
-node is associated with one or more IPv4 and/or IPv6 Subnets. The other two
-modes, "switch" and "hub", let the tinc daemons work together to form a virtual
-Ethernet network switch or hub.
+mesh-tinc is the engine. The rest of the mesh, how to start, and a trial on one computer are in one other place:
+**<https://github.com/congzhangzh/mesh-release-kit>**
 
-## This is a pre-release
+A hobby project by one person: no promise of support. Linux is what is tested most.
 
-Please note that this is NOT a stable release. Until version 1.1.0 is released,
-please use one of the 1.0.x versions if you need a stable version of tinc.
+## What it is
 
-Although tinc 1.1 will be protocol compatible with tinc 1.0.x, the functionality
-of the tinc program may still change, and the control socket protocol is not
-fixed yet.
+tinc is the work of Ivo Timmermans, Guus Sliepen and many others ([AUTHORS](AUTHORS), [the official README](README.tinc.md)).
+This is their source with their whole history, and our changes in one commit on top. **Faults you find here are ours until proven
+otherwise: report them in this project, not to tinc's authors.**
 
-# Documentation
+**It does not talk to the original tinc 1.1.** Its encrypted protocol has another version number, because the cipher is agreed
+on at the start. Every computer of a mesh runs mesh-tinc.
 
-See [QUICKSTART.md](QUICKSTART.md) for a quick guide to get tinc up and running.
-Read the [manual](https://www.tinc-vpn.org/documentation-1.1/) for more detailed
-information.
+What is different, in short (every option is described in [doc/tinc.texi](doc/tinc.texi)):
 
-# Getting tinc
+| What you get | Options |
+|---|---|
+| AES-256-GCM beside ChaCha20-Poly1305, fast on computers with AES in hardware (Guus Sliepen's work, not yet in the official 1.1) | `CipherSuites`, `PreferredCipherSuite` |
+| The data takes the first way of a list that works: UDP or TCP, over IPv6 or IPv4; it leaves a dead way and comes back later | `PathOrder` |
+| A way that loses too much is left for another one | `UDPLossLimit` |
+| Two computers can find a direct TCP way through many home routers, where UDP does not get through. Off by default, experimental | `TCPHolePunch`, `DirectPath` |
+| Passing on over another of your computers, which cannot read the sealed data, works without any option; with this one the data also takes that way when the direct one loses packets or is much slower. Off by default, experimental | `UDPRelay` |
+| A change of the network is noticed at once on Linux; a neighbour that fell silent is dialled again | `NeighbourLink` |
+| Fixed addresses and rules for single pairs of computers | `UDPAddress`, `UDPPull`, `UDPPassive`, `TCPPull`, `TCPPassive`, `UDPKeepalive`, `DataOverTCP` |
 
-## From your distribution
+Nobody but the author has examined these changes for security.
 
-Many operating system distributions have packaged tinc. Check your package
-manager first.
+## Get it
 
-## Nightly builds
+For Linux on x86_64, ready built:
 
-You can download pre-built binary packages for multiple Linux distributions and
-Windows here:
+```bash
+uv tool install mesh-tinc        # or: pipx install mesh-tinc
+mesh-tinc unpack                 # puts tincd and tinc where mesh-controller looks for them; starts nothing
+```
 
-- [development version](https://github.com/gsliepen/tinc/releases/tag/latest)
-- [latest release](https://github.com/gsliepen/tinc/releases/latest)
+mesh-controller then installs them on your computers. To build them yourself, see [INSTALL.md](INSTALL.md), or
+`mesh-controller/tools/build-dist.sh` of mesh-release-kit, which builds programs that run on any Linux.
 
-Note that these packages have not been heavily tested and are not officially
-supported by the project. Use them at your own risk. You are advised to use tinc
-shipped by your distribution, or build from source.
+## Licence
 
-## Build it from source
-
-See the file [INSTALL.md](INSTALL.md) for instructions of how to build and
-install tinc from source.
-
-# Copyright
-
-tinc is Copyright © 1998-2022 Ivo Timmermans, Guus Sliepen <guus@tinc-vpn.org>,
-and others.
-
-For a complete list of authors see the [AUTHORS](AUTHORS) file.
-
-This program is free software; you can redistribute it and/or modify it under
-the terms of the GNU General Public License as published by the Free Software
-Foundation; either version 2 of the License, or (at your option) any later
-version. See the file COPYING for more details.
+GPL, version 2 or later, with tinc's exception for OpenSSL ([COPYING](COPYING), [COPYING.README](COPYING.README)).

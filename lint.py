@@ -36,7 +36,13 @@ linters = (
     ],
     ["shfmt", "-d" if DRY else "-w", "-i", "2", "-s", "."],
     ["black", "--check" if DRY else ".", "."],
-    ["pylint", "--disable", "wrong-import-order,unused-import", "."],
+    # duplicate-code: upstream keeps two copies of its test helpers (util, tinc_util)
+    [
+        "pylint",
+        "--disable",
+        "wrong-import-order,unused-import,duplicate-code",
+        ".",
+    ],
     ["mypy", "--exclude", "build", "."],
     ["shellcheck", "-x", *glob(".ci/**/*.sh", recursive=True)],
     ["markflow", "--line-length", "80", "--check" if DRY else "--verbose", ".", ".ci"],
