@@ -173,12 +173,14 @@ def pair(ctx: Test) -> Pair:
     first.start()
     second.start()
     cmd.exchange(first, second)
+    # While both nodes run: else a relay could get a node's port, and dial itself without end
+    relays = [Relay(second.port), Relay(first.port)]
     for node in first, second:
         node.cmd("stop")
-    relays = []
-    for node, peer in ((first, second), (second, first)):
-        relay = Relay(peer.port)
-        relays.append(relay)
+    for node, peer, relay in (
+        (first, second, relays[0]),
+        (second, first, relays[1]),
+    ):
         node.cmd("add", "ConnectTo", peer.name)
         # Only these addresses: neither the remembered ones nor those of the edges, or they
         # would find the way around the relay
