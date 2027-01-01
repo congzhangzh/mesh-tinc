@@ -71,8 +71,10 @@ def asks_again(ctx: Test, sender: Sender) -> None:
 
 def _next_hop(node: Tinc, peer: Tinc) -> str:
     out, _ = node.cmd("dump", "nodes")
-    cols = next(l.split() for l in out.splitlines() if l.startswith(f"{peer} "))
-    return cols[cols.index("nexthop") + 1]
+    for cols in (line.split() for line in out.splitlines()):
+        if cols[0] == peer.name:
+            return cols[cols.index("nexthop") + 1]
+    return ""  # node has not heard of it yet
 
 
 def _about(node: Tinc, peer: Tinc) -> str:
